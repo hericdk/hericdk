@@ -1,5 +1,11 @@
 /* PixelOLED Studio Web — editor de bitmaps/animações para displays OLED (SSD1306) em ESP32/Arduino.
-   100% client-side: nada é enviado para servidores. */
+   100% client-side: nada é enviado para servidores.
+
+   Modelo de dados: cada quadro (frame) tem uma camada raster (pixels soltos, pintados com
+   lápis/borracha/balde) e uma camada vetorial de "elementos" (linha, retângulo, círculo,
+   triângulo, texto) organizados em grupos. Elementos continuam editáveis depois de criados
+   (mover, girar, redimensionar, raio de borda, espessura, preenchido). Para pré-visualização
+   e exportação, tudo é "achatado" (flatten) num bitmap 1-bit. */
 (function () {
   "use strict";
 
@@ -9,18 +15,19 @@
   const state = {
     width: 128,
     height: 64,
-    frames: [],          // array de Uint8Array (0/1), um por quadro
+    frames: [],          // array de { pixels:Uint8Array, elements:[Element], groups:[{id,name}], activeGroupId }
     durations: [],        // ms por quadro
     currentFrame: 0,
     zoom: 6,
     showGrid: true,
-    onionSkin: false,
+    onionSkin: true,
     tool: "pencil",
-    brushSize: 1,
+    brushSize: 1,          // espessura: brush raster E stroke width vetorial
+    filled: false,
+    cornerRadius: 0,
     drawValue: 1,
-    selection: null,      // {x,y,w,h} em coordenadas de pixel
-    clipboard: null,      // {w,h,data:Uint8Array}
-    floating: null,       // {x,y,w,h,data} — bloco de seleção em movimento
+    selection: null,       // { type:'group', groupId } | { type:'element', elementId }
+    elementClipboard: null,
     playing: false,
     playTimer: null,
   };
@@ -28,32 +35,77 @@
   const history = { stack: [], index: -1, limit: 60 };
 
   let drag = null; // estado transitório de arraste do ponteiro
+  let idCounter = 1;
+  function genId() { return "e" + (idCounter++) + "_" + Math.random().toString(36).slice(2, 7); }
 
   // ---------------------------------------------------------------------
-  // Utilidades de grade de pixels
+  // DOM helpers
   // ---------------------------------------------------------------------
-  function newFrame(w, h) { return new Uint8Array(w * h); }
-  function cloneFrame(f) { return new Uint8Array(f); }
+  function $(sel) { return document.querySelector(sel); }
+  function $all(sel) { return Array.from(document.querySelectorAll(sel)); }
+  function escapeHtml(s) { const d = document.createElement("div"); d.textContent = s; return d.innerHTML; }
 
-  function getPixel(frame, x, y) {
+  const pixelCanvas = () => $("#pixelCanvas");
+  const bufferCanvas = document.createElement("canvas");
+
+  // ---------------------------------------------------------------------
+  // Frames / grupos / elementos — estrutura de dados
+  // ---------------------------------------------------------------------
+  function newFrame(w, h) {
+    return { pixels: new Uint8Array(w * h), elements: [], groups: [], activeGroupId: null };
+  }
+  function cloneFrame(f) {
+    return {
+      pixels: new Uint8Array(f.pixels),
+      elements: f.elements.map((e) => ({ ...e })),
+      groups: f.groups.map((g) => ({ ...g })),
+      activeGroupId: f.activeGroupId,
+    };
+  }
+  function currentFrame() { return state.frames[state.currentFrame]; }
+  function getElementById(frame, id) { return frame.elements.find((e) => e.id === id); }
+
+  function ensureActiveGroup(frame) {
+    if (frame.activeGroupId && frame.groups.find((g) => g.id === frame.activeGroupId)) return frame.activeGroupId;
+    const g = { id: genId(), name: `Grupo ${frame.groups.length + 1}` };
+    frame.groups.push(g);
+    frame.activeGroupId = g.id;
+    return g.id;
+  }
+  function createNewGroup() {
+    const frame = currentFrame();
+    const g = { id: genId(), name: `Grupo ${frame.groups.length + 1}` };
+    frame.groups.push(g);
+    frame.activeGroupId = g.id;
+    renderGroupsList();
+  }
+  function deleteGroup(groupId) {
+    const frame = currentFrame();
+    frame.elements = frame.elements.filter((e) => e.groupId !== groupId);
+    frame.groups = frame.groups.filter((g) => g.id !== groupId);
+    if (frame.activeGroupId === groupId) frame.activeGroupId = frame.groups[0] ? frame.groups[0].id : null;
+    if (state.selection && state.selection.groupId === groupId) state.selection = null;
+    pushHistory();
+    renderGroupsList(); render(); updateStatusBar(); syncStyleControlsFromSelection();
+  }
+
+  // ---------------------------------------------------------------------
+  // Raster (pixels soltos): utilidades pixel a pixel
+  // ---------------------------------------------------------------------
+  function getPixel(pixels, x, y) {
     if (x < 0 || y < 0 || x >= state.width || y >= state.height) return 0;
-    return frame[y * state.width + x];
+    return pixels[y * state.width + x];
   }
-  function setPixel(frame, x, y, v) {
+  function setPixel(pixels, x, y, v) {
     if (x < 0 || y < 0 || x >= state.width || y >= state.height) return;
-    frame[y * state.width + x] = v ? 1 : 0;
+    pixels[y * state.width + x] = v ? 1 : 0;
   }
-  function currentFrameData() { return state.frames[state.currentFrame]; }
-
-  function stampBrush(frame, cx, cy, size, v) {
+  function stampBrush(pixels, cx, cy, size, v) {
     const half = Math.floor((size - 1) / 2);
     for (let dy = 0; dy < size; dy++) {
-      for (let dx = 0; dx < size; dx++) {
-        setPixel(frame, cx - half + dx, cy - half + dy, v);
-      }
+      for (let dx = 0; dx < size; dx++) setPixel(pixels, cx - half + dx, cy - half + dy, v);
     }
   }
-
   function bresenhamLine(x0, y0, x1, y1, cb) {
     x0 = Math.round(x0); y0 = Math.round(y0); x1 = Math.round(x1); y1 = Math.round(y1);
     let dx = Math.abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
@@ -67,97 +119,99 @@
       if (e2 <= dx) { err += dx; y0 += sy; }
     }
   }
-
-  function strokeLine(frame, x0, y0, x1, y1, size, v) {
-    bresenhamLine(x0, y0, x1, y1, (x, y) => stampBrush(frame, x, y, size, v));
+  function strokeLine(pixels, x0, y0, x1, y1, size, v) {
+    bresenhamLine(x0, y0, x1, y1, (x, y) => stampBrush(pixels, x, y, size, v));
   }
-
-  function drawRect(frame, x0, y0, x1, y1, filled, v) {
-    const xa = Math.min(x0, x1), xb = Math.max(x0, x1);
-    const ya = Math.min(y0, y1), yb = Math.max(y0, y1);
-    if (filled) {
-      for (let y = ya; y <= yb; y++) for (let x = xa; x <= xb; x++) setPixel(frame, x, y, v);
-    } else {
-      for (let x = xa; x <= xb; x++) { setPixel(frame, x, ya, v); setPixel(frame, x, yb, v); }
-      for (let y = ya; y <= yb; y++) { setPixel(frame, xa, y, v); setPixel(frame, xb, y, v); }
-    }
-  }
-
-  function drawEllipse(frame, x0, y0, x1, y1, filled, v) {
-    const xa = Math.min(x0, x1), xb = Math.max(x0, x1);
-    const ya = Math.min(y0, y1), yb = Math.max(y0, y1);
-    const rx = Math.max(1, (xb - xa) / 2), ry = Math.max(1, (yb - ya) / 2);
-    const cx = (xa + xb) / 2, cy = (ya + yb) / 2;
-    if (filled) {
-      for (let y = Math.floor(ya); y <= Math.ceil(yb); y++) {
-        for (let x = Math.floor(xa); x <= Math.ceil(xb); x++) {
-          const nx = (x - cx) / rx, ny = (y - cy) / ry;
-          if (nx * nx + ny * ny <= 1) setPixel(frame, x, y, v);
-        }
-      }
-    } else {
-      const steps = Math.max(64, Math.round(Math.PI * (rx + ry)));
-      let px = null, py = null;
-      for (let i = 0; i <= steps; i++) {
-        const t = (i / steps) * Math.PI * 2;
-        const x = Math.round(cx + rx * Math.cos(t));
-        const y = Math.round(cy + ry * Math.sin(t));
-        if (px !== null) strokeLine(frame, px, py, x, y, 1, v); else setPixel(frame, x, y, v);
-        px = x; py = y;
-      }
-    }
-  }
-
-  function drawTriangle(frame, x0, y0, x1, y1, filled, v) {
-    const xa = Math.min(x0, x1), xb = Math.max(x0, x1);
-    const ya = Math.min(y0, y1), yb = Math.max(y0, y1);
-    const apex = { x: Math.round((xa + xb) / 2), y: ya };
-    const bl = { x: xa, y: yb };
-    const br = { x: xb, y: yb };
-    if (filled) {
-      const pts = [apex, bl, br].sort((a, b) => a.y - b.y);
-      for (let y = pts[0].y; y <= pts[2].y; y++) {
-        const xs = [];
-        const edges = [[pts[0], pts[1]], [pts[1], pts[2]], [pts[0], pts[2]]];
-        for (const [p0, p1] of edges) {
-          if (p0.y === p1.y) continue;
-          if (y >= Math.min(p0.y, p1.y) && y <= Math.max(p0.y, p1.y)) {
-            const t = (y - p0.y) / (p1.y - p0.y);
-            xs.push(p0.x + t * (p1.x - p0.x));
-          }
-        }
-        if (xs.length >= 2) {
-          const xmin = Math.round(Math.min(...xs)), xmax = Math.round(Math.max(...xs));
-          for (let x = xmin; x <= xmax; x++) setPixel(frame, x, y, v);
-        }
-      }
-    } else {
-      strokeLine(frame, apex.x, apex.y, bl.x, bl.y, 1, v);
-      strokeLine(frame, bl.x, bl.y, br.x, br.y, 1, v);
-      strokeLine(frame, br.x, br.y, apex.x, apex.y, 1, v);
-    }
-  }
-
-  function floodFill(frame, x, y, v) {
-    const target = getPixel(frame, x, y);
-    if (target === v) return;
+  function bucketFill(px, py, value) {
+    const frame = currentFrame();
+    const flat = flattenFrame(frame);
+    const target = flat[py * state.width + px];
+    if (target === value) return;
     const w = state.width, h = state.height;
-    const stack = [[x, y]];
+    const stack = [[px, py]];
     const visited = new Uint8Array(w * h);
+    const region = [];
     while (stack.length) {
       const [cx, cy] = stack.pop();
       if (cx < 0 || cy < 0 || cx >= w || cy >= h) continue;
       const idx = cy * w + cx;
       if (visited[idx]) continue;
-      if (frame[idx] !== target) continue;
+      if (flat[idx] !== target) continue;
       visited[idx] = 1;
-      frame[idx] = v;
+      region.push(idx);
       stack.push([cx + 1, cy], [cx - 1, cy], [cx, cy + 1], [cx, cy - 1]);
     }
+    region.forEach((i) => { frame.pixels[i] = value; });
   }
 
   // ---------------------------------------------------------------------
-  // Histórico (undo/redo) — snapshot completo do projeto (leve o bastante)
+  // Geometria vetorial (rotação, hit-test, handles)
+  // ---------------------------------------------------------------------
+  function rotatePoint(px, py, angle) {
+    const c = Math.cos(angle), s = Math.sin(angle);
+    return { x: px * c - py * s, y: px * s + py * c };
+  }
+  function elementCorners(el) {
+    const cx = el.x + el.w / 2, cy = el.y + el.h / 2;
+    const hw = el.w / 2, hh = el.h / 2;
+    return [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]].map(([lx, ly]) => {
+      const r = rotatePoint(lx, ly, el.rotation || 0);
+      return { x: cx + r.x, y: cy + r.y };
+    });
+  }
+  function hitTestElement(el, px, py) {
+    const cx = el.x + el.w / 2, cy = el.y + el.h / 2;
+    const rel = rotatePoint(px - cx, py - cy, -(el.rotation || 0));
+    const hw = el.w / 2, hh = el.h / 2;
+    if (el.type === "circle") {
+      const nx = hw ? rel.x / hw : 0, ny = hh ? rel.y / hh : 0;
+      return nx * nx + ny * ny <= 1.15;
+    }
+    return Math.abs(rel.x) <= hw + 1.5 && Math.abs(rel.y) <= hh + 1.5;
+  }
+  function hitTestTopElement(frame, px, py) {
+    for (let i = frame.elements.length - 1; i >= 0; i--) {
+      if (hitTestElement(frame.elements[i], px, py)) return frame.elements[i];
+    }
+    return null;
+  }
+
+  const HANDLE_TABLE = {
+    default: {
+      nw: (hw, hh) => ({ x: -hw, y: -hh }), n: (hw, hh) => ({ x: 0, y: -hh }), ne: (hw, hh) => ({ x: hw, y: -hh }),
+      e: (hw, hh) => ({ x: hw, y: 0 }), se: (hw, hh) => ({ x: hw, y: hh }), s: (hw, hh) => ({ x: 0, y: hh }),
+      sw: (hw, hh) => ({ x: -hw, y: hh }), w: (hw, hh) => ({ x: -hw, y: 0 }),
+      rotate: (hw, hh, zoom) => ({ x: 0, y: -hh - 18 / zoom }),
+    },
+    line: {
+      w: (hw) => ({ x: -hw, y: 0 }), e: (hw) => ({ x: hw, y: 0 }),
+      rotate: (hw, hh, zoom) => ({ x: 0, y: -18 / zoom }),
+    },
+  };
+  function handleTableFor(el) { return HANDLE_TABLE[el.type === "line" ? "line" : "default"]; }
+  function getHandlePositionsWorld(el) {
+    const table = handleTableFor(el);
+    const cx = el.x + el.w / 2, cy = el.y + el.h / 2;
+    const out = {};
+    Object.keys(table).forEach((name) => {
+      const local = table[name](el.w / 2, el.h / 2, state.zoom);
+      const r = rotatePoint(local.x, local.y, el.rotation || 0);
+      out[name] = { x: cx + r.x, y: cy + r.y };
+    });
+    return out;
+  }
+  function hitTestHandle(el, px, py) {
+    if (!el) return null;
+    const handles = getHandlePositionsWorld(el);
+    const tol = 6.5 / state.zoom;
+    for (const name in handles) {
+      if (Math.hypot(px - handles[name].x, py - handles[name].y) <= tol) return name;
+    }
+    return null;
+  }
+
+  // ---------------------------------------------------------------------
+  // Histórico (undo/redo) — snapshot completo do projeto
   // ---------------------------------------------------------------------
   function snapshot() {
     return {
@@ -180,11 +234,13 @@
     state.frames = s.frames.map(cloneFrame);
     state.durations = s.durations.slice();
     state.currentFrame = Math.min(s.currentFrame, state.frames.length - 1);
-    state.selection = null; state.floating = null;
+    state.selection = null;
     resizeCanvases();
     renderFramesList();
+    renderGroupsList();
     render();
     updateStatusBar();
+    syncStyleControlsFromSelection();
   }
   function undo() {
     if (history.index <= 0) return;
@@ -204,15 +260,6 @@
   }
 
   // ---------------------------------------------------------------------
-  // DOM helpers
-  // ---------------------------------------------------------------------
-  function $(sel) { return document.querySelector(sel); }
-  function $all(sel) { return Array.from(document.querySelectorAll(sel)); }
-
-  const pixelCanvas = () => $("#pixelCanvas");
-  const bufferCanvas = document.createElement("canvas");
-
-  // ---------------------------------------------------------------------
   // Projeto / redimensionamento
   // ---------------------------------------------------------------------
   function newProject(w, h, keepHistory) {
@@ -220,11 +267,13 @@
     state.frames = [newFrame(w, h)];
     state.durations = [200];
     state.currentFrame = 0;
-    state.selection = null; state.floating = null; state.clipboard = null;
+    state.selection = null; state.elementClipboard = null;
     resizeCanvases();
     renderFramesList();
+    renderGroupsList();
     render();
     updateStatusBar();
+    syncStyleControlsFromSelection();
     if (!keepHistory) { history.stack = []; history.index = -1; pushHistory(); }
   }
 
@@ -233,15 +282,19 @@
       const nf = newFrame(w, h);
       const cw = Math.min(w, state.width), ch = Math.min(h, state.height);
       for (let y = 0; y < ch; y++) {
-        for (let x = 0; x < cw; x++) nf[y * w + x] = f[y * state.width + x];
+        for (let x = 0; x < cw; x++) nf.pixels[y * w + x] = f.pixels[y * state.width + x];
       }
+      nf.elements = f.elements.map((e) => ({ ...e }));
+      nf.groups = f.groups.map((g) => ({ ...g }));
+      nf.activeGroupId = f.activeGroupId;
       return nf;
     });
     state.width = w; state.height = h;
     state.frames = newFrames;
-    state.selection = null; state.floating = null;
+    state.selection = null;
     resizeCanvases();
     renderFramesList();
+    renderGroupsList();
     render();
     updateStatusBar();
     pushHistory();
@@ -256,19 +309,99 @@
   }
 
   // ---------------------------------------------------------------------
-  // Renderização
+  // Rasterização de elementos vetoriais (para preview e exportação)
+  // ---------------------------------------------------------------------
+  function roundRectPath(ctx, x, y, w, h, r) {
+    r = Math.max(0, Math.min(r, w / 2, h / 2));
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + w - r, y);
+    ctx.arcTo(x + w, y, x + w, y + r, r);
+    ctx.lineTo(x + w, y + h - r);
+    ctx.arcTo(x + w, y + h, x + w - r, y + h, r);
+    ctx.lineTo(x + r, y + h);
+    ctx.arcTo(x, y + h, x, y + h - r, r);
+    ctx.lineTo(x, y + r);
+    ctx.arcTo(x, y, x + r, y, r);
+    ctx.closePath();
+  }
+  function drawElementOnCtx(ctx, el) {
+    ctx.save();
+    const cx = el.x + el.w / 2, cy = el.y + el.h / 2;
+    ctx.translate(cx, cy);
+    ctx.rotate(el.rotation || 0);
+    ctx.globalCompositeOperation = el.value ? "source-over" : "destination-out";
+    ctx.fillStyle = "#fff";
+    ctx.strokeStyle = "#fff";
+    ctx.lineWidth = Math.max(1, el.strokeWidth || 1);
+    ctx.lineJoin = "round";
+    const hw = el.w / 2, hh = el.h / 2;
+    switch (el.type) {
+      case "rect": {
+        const r = Math.max(0, Math.min(el.radius || 0, hw, hh));
+        roundRectPath(ctx, -hw, -hh, el.w, el.h, r);
+        if (el.filled) ctx.fill(); else ctx.stroke();
+        break;
+      }
+      case "circle": {
+        ctx.beginPath();
+        ctx.ellipse(0, 0, Math.max(hw, 0.1), Math.max(hh, 0.1), 0, 0, Math.PI * 2);
+        if (el.filled) ctx.fill(); else ctx.stroke();
+        break;
+      }
+      case "triangle": {
+        ctx.beginPath();
+        ctx.moveTo(0, -hh); ctx.lineTo(-hw, hh); ctx.lineTo(hw, hh); ctx.closePath();
+        if (el.filled) ctx.fill(); else ctx.stroke();
+        break;
+      }
+      case "line": {
+        ctx.beginPath();
+        ctx.moveTo(-hw, 0); ctx.lineTo(hw, 0);
+        ctx.stroke();
+        break;
+      }
+      case "text": {
+        ctx.font = `${el.fontSize}px monospace`;
+        ctx.textBaseline = "top";
+        ctx.fillText(el.text, -hw, -hh);
+        break;
+      }
+    }
+    ctx.restore();
+  }
+  function flattenFrame(frame) {
+    const off = document.createElement("canvas");
+    off.width = state.width; off.height = state.height;
+    const ctx = off.getContext("2d");
+    const img = ctx.createImageData(state.width, state.height);
+    for (let i = 0; i < frame.pixels.length; i++) {
+      const o = i * 4;
+      img.data[o] = 255; img.data[o + 1] = 255; img.data[o + 2] = 255;
+      img.data[o + 3] = frame.pixels[i] ? 255 : 0;
+    }
+    ctx.putImageData(img, 0, 0);
+    frame.elements.forEach((el) => drawElementOnCtx(ctx, el));
+    const outImg = ctx.getImageData(0, 0, state.width, state.height);
+    const out = new Uint8Array(state.width * state.height);
+    for (let i = 0; i < out.length; i++) out[i] = outImg.data[i * 4 + 3] > 127 ? 1 : 0;
+    return out;
+  }
+
+  // ---------------------------------------------------------------------
+  // Renderização da tela principal
   // ---------------------------------------------------------------------
   function render() {
-    const frame = currentFrameData();
+    const frame = currentFrame();
+    const flat = flattenFrame(frame);
     const bctx = bufferCanvas.getContext("2d");
     const img = bctx.createImageData(state.width, state.height);
-    const onionPrev = state.onionSkin && state.currentFrame > 0 ? state.frames[state.currentFrame - 1] : null;
+    const onionPrev = state.onionSkin && state.currentFrame > 0 ? flattenFrame(state.frames[state.currentFrame - 1]) : null;
 
-    for (let i = 0; i < frame.length; i++) {
+    for (let i = 0; i < flat.length; i++) {
       let r, g, b, a = 255;
-      const source = state.floating ? maskedValueWithFloating(i) : frame[i];
-      if (source) { r = 234; g = 247; b = 255; }
-      else if (onionPrev && onionPrev[i]) { r = 79; g = 209; b = 255; a = 60; }
+      if (flat[i]) { r = 234; g = 247; b = 255; }
+      else if (onionPrev && onionPrev[i]) { r = 255; g = 167; b = 38; a = 100; }
       else { r = 5; g = 7; b = 10; }
       const o = i * 4;
       img.data[o] = r; img.data[o + 1] = g; img.data[o + 2] = b; img.data[o + 3] = a;
@@ -284,68 +417,61 @@
     ctx.drawImage(bufferCanvas, 0, 0, c.width, c.height);
 
     if (state.showGrid && state.zoom >= 4) drawGrid(ctx);
-    if (state.floating) drawFloatingOutline(ctx);
-    if (state.selection && !state.floating) drawSelectionOutline(ctx, state.selection);
-    if (drag && drag.previewShape) drawShapePreviewOutline(ctx);
-  }
-
-  function maskedValueWithFloating(idx) {
-    const x = idx % state.width, y = Math.floor(idx / state.width);
-    const fl = state.floating;
-    if (x >= fl.x && x < fl.x + fl.w && y >= fl.y && y < fl.y + fl.h) {
-      return fl.data[(y - fl.y) * fl.w + (x - fl.x)];
-    }
-    return currentFrameData()[idx];
+    drawSelectionOverlay(ctx);
   }
 
   function drawGrid(ctx) {
     ctx.strokeStyle = "rgba(255,255,255,0.08)";
     ctx.lineWidth = 1;
     ctx.beginPath();
-    for (let x = 0; x <= state.width; x++) {
-      ctx.moveTo(x * state.zoom + 0.5, 0);
-      ctx.lineTo(x * state.zoom + 0.5, state.height * state.zoom);
-    }
-    for (let y = 0; y <= state.height; y++) {
-      ctx.moveTo(0, y * state.zoom + 0.5);
-      ctx.lineTo(state.width * state.zoom, y * state.zoom + 0.5);
-    }
+    for (let x = 0; x <= state.width; x++) { ctx.moveTo(x * state.zoom + 0.5, 0); ctx.lineTo(x * state.zoom + 0.5, state.height * state.zoom); }
+    for (let y = 0; y <= state.height; y++) { ctx.moveTo(0, y * state.zoom + 0.5); ctx.lineTo(state.width * state.zoom, y * state.zoom + 0.5); }
     ctx.stroke();
-    // grade reforçada a cada 8px (referência de "página" SSD1306)
     ctx.strokeStyle = "rgba(79,209,255,0.25)";
     ctx.beginPath();
-    for (let y = 0; y <= state.height; y += 8) {
-      ctx.moveTo(0, y * state.zoom + 0.5);
-      ctx.lineTo(state.width * state.zoom, y * state.zoom + 0.5);
-    }
+    for (let y = 0; y <= state.height; y += 8) { ctx.moveTo(0, y * state.zoom + 0.5); ctx.lineTo(state.width * state.zoom, y * state.zoom + 0.5); }
     ctx.stroke();
   }
 
-  function drawSelectionOutline(ctx, sel) {
-    ctx.save();
-    ctx.strokeStyle = "#4fd1ff";
-    ctx.lineWidth = 2;
-    ctx.setLineDash([5, 3]);
-    ctx.strokeRect(sel.x * state.zoom, sel.y * state.zoom, sel.w * state.zoom, sel.h * state.zoom);
-    ctx.restore();
-  }
-  function drawFloatingOutline(ctx) {
-    const fl = state.floating;
-    ctx.save();
-    ctx.strokeStyle = "#3ecf8e";
-    ctx.lineWidth = 2;
-    ctx.setLineDash([5, 3]);
-    ctx.strokeRect(fl.x * state.zoom, fl.y * state.zoom, fl.w * state.zoom, fl.h * state.zoom);
-    ctx.restore();
-  }
-  function drawShapePreviewOutline(ctx) {
-    const { x0, y0, x1, y1 } = drag.previewShape;
-    ctx.save();
-    ctx.strokeStyle = "rgba(255,255,255,0.6)";
-    ctx.lineWidth = 1;
-    ctx.strokeRect(Math.min(x0, x1) * state.zoom, Math.min(y0, y1) * state.zoom,
-      (Math.abs(x1 - x0) + 1) * state.zoom, (Math.abs(y1 - y0) + 1) * state.zoom);
-    ctx.restore();
+  function drawSelectionOverlay(ctx) {
+    if (!state.selection) return;
+    const frame = currentFrame();
+    if (state.selection.type === "group") {
+      const els = frame.elements.filter((e) => e.groupId === state.selection.groupId);
+      if (!els.length) return;
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      els.forEach((el) => elementCorners(el).forEach((c) => {
+        minX = Math.min(minX, c.x); minY = Math.min(minY, c.y);
+        maxX = Math.max(maxX, c.x); maxY = Math.max(maxY, c.y);
+      }));
+      ctx.save();
+      ctx.strokeStyle = "#3ecf8e"; ctx.lineWidth = 2; ctx.setLineDash([5, 3]);
+      ctx.strokeRect(minX * state.zoom, minY * state.zoom, (maxX - minX) * state.zoom, (maxY - minY) * state.zoom);
+      ctx.restore();
+    } else if (state.selection.type === "element") {
+      const el = getElementById(frame, state.selection.elementId);
+      if (!el) return;
+      const corners = elementCorners(el);
+      ctx.save();
+      ctx.strokeStyle = "#4fd1ff"; ctx.lineWidth = 2; ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      corners.forEach((c, i) => { const X = c.x * state.zoom, Y = c.y * state.zoom; if (i === 0) ctx.moveTo(X, Y); else ctx.lineTo(X, Y); });
+      ctx.closePath(); ctx.stroke();
+      ctx.setLineDash([]);
+      const handles = getHandlePositionsWorld(el);
+      Object.keys(handles).forEach((name) => {
+        const sx = handles[name].x * state.zoom, sy = handles[name].y * state.zoom;
+        ctx.beginPath();
+        if (name === "rotate") {
+          ctx.fillStyle = "#3ecf8e";
+          ctx.arc(sx, sy, 5, 0, Math.PI * 2); ctx.fill();
+        } else {
+          ctx.fillStyle = "#0e1116"; ctx.strokeStyle = "#4fd1ff"; ctx.lineWidth = 1.5;
+          ctx.rect(sx - 4, sy - 4, 8, 8); ctx.fill(); ctx.stroke();
+        }
+      });
+      ctx.restore();
+    }
   }
 
   function updateStatusBar() {
@@ -353,6 +479,17 @@
     const bytesPerFrame = Math.ceil(state.width / 8) * state.height;
     $("#statusBytes").textContent = `${bytesPerFrame} bytes/quadro`;
     $("#statusFrame").textContent = `Quadro ${state.currentFrame + 1}/${state.frames.length}`;
+    const frame = currentFrame();
+    let selTxt = "";
+    if (state.selection && state.selection.type === "group") {
+      const g = frame.groups.find((gr) => gr.id === state.selection.groupId);
+      const count = frame.elements.filter((e) => e.groupId === state.selection.groupId).length;
+      selTxt = g ? `Grupo: ${g.name} (${count} elemento${count === 1 ? "" : "s"})` : "";
+    } else if (state.selection && state.selection.type === "element") {
+      const el = getElementById(frame, state.selection.elementId);
+      selTxt = el ? `Elemento: ${el.type}` : "";
+    }
+    $("#statusSelection").textContent = selTxt;
   }
 
   // ---------------------------------------------------------------------
@@ -362,267 +499,334 @@
     const c = pixelCanvas();
     const rect = c.getBoundingClientRect();
     const scaleX = c.width / rect.width, scaleY = c.height / rect.height;
-    const px = Math.floor(((evt.clientX - rect.left) * scaleX) / state.zoom);
-    const py = Math.floor(((evt.clientY - rect.top) * scaleY) / state.zoom);
-    return { x: px, y: py };
+    const px = ((evt.clientX - rect.left) * scaleX) / state.zoom;
+    const py = ((evt.clientY - rect.top) * scaleY) / state.zoom;
+    return { x: px, y: py, ix: Math.floor(px), iy: Math.floor(py) };
   }
 
   function onPointerDown(evt) {
-    if (evt.button === 2) return; // botão direito é tratado à parte (apagar rápido)
-    const { x, y } = canvasToPixel(evt);
+    if (evt.button === 2) return;
+    const p = canvasToPixel(evt);
     const tool = state.tool;
-    const v = state.drawValue;
+    const frame = currentFrame();
 
-    if (tool === "text") { openTextOverlay(x, y, evt.clientX, evt.clientY); return; }
+    if (tool === "text") { openTextCreator(p.ix, p.iy, evt.clientX, evt.clientY); return; }
 
-    if (tool === "select") { handleSelectPointerDown(x, y); return; }
-
-    pushHistory(); // snapshot antes de qualquer alteração de pixel
-    const frame = currentFrameData();
+    if (tool === "select") { handleSelectPointerDown(p, evt); return; }
 
     if (tool === "pencil" || tool === "eraser") {
-      const val = tool === "eraser" ? 0 : v;
-      stampBrush(frame, x, y, state.brushSize, val);
-      drag = { tool, last: { x, y }, val };
+      const val = tool === "eraser" ? 0 : state.drawValue;
+      stampBrush(frame.pixels, p.ix, p.iy, state.brushSize, val);
+      drag = { mode: "paint", last: { x: p.ix, y: p.iy }, val };
     } else if (tool === "bucket") {
-      floodFill(frame, x, y, v);
+      bucketFill(p.ix, p.iy, state.drawValue);
       drag = null;
-    } else if (["line", "rect", "rectFill", "circle", "circleFill", "triangle", "triangleFill"].includes(tool)) {
-      drag = { tool, start: { x, y }, val: v, previewShape: { x0: x, y0: y, x1: x, y1: y } };
+      pushHistory();
+    } else if (["line", "rect", "circle", "triangle"].includes(tool)) {
+      ensureActiveGroup(frame);
+      const el = {
+        id: genId(), type: tool, x: p.x, y: p.y, w: 0, h: 0, rotation: 0,
+        filled: state.filled, strokeWidth: state.brushSize,
+        radius: tool === "rect" ? state.cornerRadius : 0,
+        value: state.drawValue, groupId: frame.activeGroupId,
+      };
+      if (tool === "line") el.h = Math.max(state.brushSize, 6);
+      frame.elements.push(el);
+      state.selection = { type: "element", elementId: el.id };
+      drag = { mode: "createElement", elType: tool, start: { x: p.x, y: p.y }, elId: el.id };
     }
     render();
   }
 
   function onPointerMove(evt) {
-    $("#statusCoords").textContent = `x: ${Math.max(0, canvasToPixel(evt).x)} y: ${Math.max(0, canvasToPixel(evt).y)}`;
+    const p = canvasToPixel(evt);
+    $("#statusCoords").textContent = `x: ${Math.max(0, Math.floor(p.x))} y: ${Math.max(0, Math.floor(p.y))}`;
     if (!drag) return;
-    const { x, y } = canvasToPixel(evt);
+    const frame = currentFrame();
 
-    if (drag.tool === "pencil" || drag.tool === "eraser") {
-      const frame = currentFrameData();
-      strokeLine(frame, drag.last.x, drag.last.y, x, y, state.brushSize, drag.val);
-      drag.last = { x, y };
+    if (drag.mode === "paint") {
+      strokeLine(frame.pixels, drag.last.x, drag.last.y, p.ix, p.iy, state.brushSize, drag.val);
+      drag.last = { x: p.ix, y: p.iy };
       render();
-    } else if (drag.previewShape) {
-      drag.previewShape.x1 = x; drag.previewShape.y1 = y;
+    } else if (drag.mode === "createElement") {
+      const el = getElementById(frame, drag.elId);
+      if (!el) return;
+      if (drag.elType === "line") {
+        const dx = p.x - drag.start.x, dy = p.y - drag.start.y;
+        const len = Math.max(2, Math.hypot(dx, dy));
+        const angle = Math.atan2(dy, dx);
+        const thickness = el.h;
+        const cx = drag.start.x + Math.cos(angle) * len / 2;
+        const cy = drag.start.y + Math.sin(angle) * len / 2;
+        el.w = len; el.rotation = angle;
+        el.x = cx - len / 2; el.y = cy - thickness / 2;
+      } else {
+        let w = p.x - drag.start.x, h = p.y - drag.start.y;
+        if (evt.shiftKey) {
+          const s = Math.max(Math.abs(w), Math.abs(h));
+          w = (w < 0 ? -1 : 1) * s; h = (h < 0 ? -1 : 1) * s;
+        }
+        el.x = Math.min(drag.start.x, drag.start.x + w);
+        el.y = Math.min(drag.start.y, drag.start.y + h);
+        el.w = Math.abs(w); el.h = Math.abs(h);
+      }
       render();
-    } else if (drag.moveSelection) {
-      const dx = x - drag.moveSelection.pointerStart.x, dy = y - drag.moveSelection.pointerStart.y;
-      state.floating.x = drag.moveSelection.origin.x + dx;
-      state.floating.y = drag.moveSelection.origin.y + dy;
+    } else if (drag.mode === "moveGroup") {
+      const dx = p.x - drag.pointerStart.x, dy = p.y - drag.pointerStart.y;
+      drag.orig.forEach((o) => { const el = getElementById(frame, o.id); if (el) { el.x = o.x + dx; el.y = o.y + dy; } });
       render();
-    } else if (drag.rubberBand) {
-      state.selection = normalizeRect(drag.rubberBand.x0, drag.rubberBand.y0, x, y);
-      render();
+    } else if (drag.mode === "moveElement") {
+      const el = getElementById(frame, drag.elementId);
+      if (el) { el.x = drag.origX + (p.x - drag.pointerStart.x); el.y = drag.origY + (p.y - drag.pointerStart.y); render(); }
+    } else if (drag.mode === "resizeElement") {
+      const el = getElementById(frame, drag.elementId);
+      if (el) { applyResize(el, drag, p.x, p.y, evt.shiftKey); render(); }
+    } else if (drag.mode === "rotateElement") {
+      const el = getElementById(frame, drag.elementId);
+      if (el) {
+        const cx = el.x + el.w / 2, cy = el.y + el.h / 2;
+        let ang = Math.atan2(p.y - cy, p.x - cx) + Math.PI / 2;
+        if (evt.shiftKey) { const step = Math.PI / 12; ang = Math.round(ang / step) * step; }
+        el.rotation = ang;
+        render();
+      }
     }
   }
 
-  function onPointerUp(evt) {
+  function onPointerUp() {
     if (!drag) return;
-    const { x, y } = canvasToPixel(evt);
-    const frame = currentFrameData();
-
-    if (drag.previewShape) {
-      const { x: x0, y: y0 } = drag.start;
-      commitShape(drag.tool, frame, x0, y0, x, y, drag.val);
-    } else if (drag.moveSelection) {
-      // posição final já refletida em state.floating; permanece flutuante até nova ação
-    } else if (drag.rubberBand) {
-      if (state.selection && (state.selection.w < 1 || state.selection.h < 1)) state.selection = null;
-      updateSelectionUI();
+    const frame = currentFrame();
+    if (drag.mode === "createElement") {
+      const el = getElementById(frame, drag.elId);
+      if (el) {
+        if (drag.elType === "line") { if (el.w < 3) el.w = 12; }
+        else { if (el.w < 3) el.w = 12; if (el.h < 3) el.h = 12; }
+      }
+      setTool("select");
     }
+    pushHistory();
     drag = null;
+    renderGroupsList();
+    syncStyleControlsFromSelection();
     render();
+    updateStatusBar();
   }
 
-  function commitShape(tool, frame, x0, y0, x1, y1, v) {
-    switch (tool) {
-      case "line": strokeLine(frame, x0, y0, x1, y1, state.brushSize, v); break;
-      case "rect": drawRect(frame, x0, y0, x1, y1, false, v); break;
-      case "rectFill": drawRect(frame, x0, y0, x1, y1, true, v); break;
-      case "circle": drawEllipse(frame, x0, y0, x1, y1, false, v); break;
-      case "circleFill": drawEllipse(frame, x0, y0, x1, y1, true, v); break;
-      case "triangle": drawTriangle(frame, x0, y0, x1, y1, false, v); break;
-      case "triangleFill": drawTriangle(frame, x0, y0, x1, y1, true, v); break;
+  function applyResize(el, dragInfo, mouseX, mouseY, shiftKey) {
+    const rot = el.rotation || 0;
+    const d = { x: mouseX - dragInfo.anchorWorld.x, y: mouseY - dragInfo.anchorWorld.y };
+    const dLocal = rotatePoint(d.x, d.y, -rot);
+    const minSize = 4;
+    let newW = el.w, newH = el.h;
+    if (dragInfo.affectsX) newW = Math.max(minSize, Math.abs(dLocal.x));
+    if (dragInfo.affectsY) newH = Math.max(minSize, Math.abs(dLocal.y));
+    if (shiftKey && dragInfo.affectsX && dragInfo.affectsY && el.type !== "line" && el.type !== "text") {
+      const s = Math.max(newW, newH);
+      newW = s; newH = s;
     }
+    const anchorLocalNew = { x: Math.sign(dragInfo.anchorLocal.x) * newW / 2, y: Math.sign(dragInfo.anchorLocal.y) * newH / 2 };
+    const rotOffset = rotatePoint(anchorLocalNew.x, anchorLocalNew.y, rot);
+    const centerWorld = { x: dragInfo.anchorWorld.x - rotOffset.x, y: dragInfo.anchorWorld.y - rotOffset.y };
+    el.w = newW; el.h = newH;
+    el.x = centerWorld.x - newW / 2;
+    el.y = centerWorld.y - newH / 2;
   }
 
-  function normalizeRect(x0, y0, x1, y1) {
-    const xa = Math.max(0, Math.min(x0, x1)), xb = Math.min(state.width - 1, Math.max(x0, x1));
-    const ya = Math.max(0, Math.min(y0, y1)), yb = Math.min(state.height - 1, Math.max(y0, y1));
-    return { x: xa, y: ya, w: xb - xa + 1, h: yb - ya + 1 };
-  }
-
-  function handleSelectPointerDown(x, y) {
+  // -- ferramenta de seleção: grupo (mover) x elemento (mover/girar/redimensionar) --
+  function selectTargetFor(hitEl) {
     const sel = state.selection;
-    if (sel && !state.floating && x >= sel.x && x < sel.x + sel.w && y >= sel.y && y < sel.y + sel.h) {
-      pushHistory();
-      // levanta o bloco selecionado para mover
-      const frame = currentFrameData();
-      const data = new Uint8Array(sel.w * sel.h);
-      for (let yy = 0; yy < sel.h; yy++) for (let xx = 0; xx < sel.w; xx++) {
-        data[yy * sel.w + xx] = getPixel(frame, sel.x + xx, sel.y + yy);
-        setPixel(frame, sel.x + xx, sel.y + yy, 0);
+    if (sel && sel.type === "element" && sel.elementId === hitEl.id) return "moveElement";
+    if (sel && sel.type === "element") {
+      const frame = currentFrame();
+      const curEl = getElementById(frame, sel.elementId);
+      if (curEl && curEl.groupId === hitEl.groupId && hitEl.id !== curEl.id) {
+        state.selection = { type: "element", elementId: hitEl.id };
+        return "moveElement";
       }
-      state.floating = { x: sel.x, y: sel.y, w: sel.w, h: sel.h, data };
-      drag = { moveSelection: { pointerStart: { x, y }, origin: { x: sel.x, y: sel.y } } };
+    }
+    // clique simples (mesmo que já estivesse selecionado) sempre atua no grupo inteiro;
+    // dois cliques rápidos (dblclick) é que "entram" no elemento individual — ver onDoubleClick.
+    state.selection = { type: "group", groupId: hitEl.groupId };
+    return "moveGroup";
+  }
+
+  function beginHandleDrag(el, handle) {
+    if (handle === "rotate") {
+      drag = { mode: "rotateElement", elementId: el.id };
+      return;
+    }
+    const table = handleTableFor(el);
+    const handleLocal = table[handle](el.w / 2, el.h / 2, state.zoom);
+    const anchorLocal = { x: -handleLocal.x, y: -handleLocal.y };
+    const cx = el.x + el.w / 2, cy = el.y + el.h / 2;
+    const rOff = rotatePoint(anchorLocal.x, anchorLocal.y, el.rotation || 0);
+    drag = {
+      mode: "resizeElement", elementId: el.id, handle,
+      anchorLocal, anchorWorld: { x: cx + rOff.x, y: cy + rOff.y },
+      affectsX: handleLocal.x !== 0, affectsY: handleLocal.y !== 0,
+    };
+  }
+  function beginMoveGroup(groupId, x, y) {
+    const frame = currentFrame();
+    const orig = frame.elements.filter((e) => e.groupId === groupId).map((e) => ({ id: e.id, x: e.x, y: e.y }));
+    drag = { mode: "moveGroup", groupId, pointerStart: { x, y }, orig };
+  }
+  function beginMoveElement(elementId, x, y) {
+    const el = getElementById(currentFrame(), elementId);
+    drag = { mode: "moveElement", elementId, pointerStart: { x, y }, origX: el.x, origY: el.y };
+  }
+
+  function handleSelectPointerDown(p, evt) {
+    const frame = currentFrame();
+    if (state.selection && state.selection.type === "element") {
+      const el = getElementById(frame, state.selection.elementId);
+      const handle = el && hitTestHandle(el, p.x, p.y);
+      if (handle) { beginHandleDrag(el, handle); render(); return; }
+    }
+    const hitEl = hitTestTopElement(frame, p.x, p.y);
+    if (hitEl) {
+      const mode = selectTargetFor(hitEl);
+      if (mode === "moveGroup") beginMoveGroup(state.selection.groupId, p.x, p.y);
+      else beginMoveElement(state.selection.elementId, p.x, p.y);
     } else {
-      if (state.floating) commitFloating();
-      drag = { rubberBand: { x0: x, y0: y } };
-      state.selection = { x, y, w: 1, h: 1 };
+      state.selection = null;
+      drag = null;
     }
+    renderGroupsList();
+    syncStyleControlsFromSelection();
     render();
+    updateStatusBar();
   }
 
-  function commitFloating() {
-    if (!state.floating) return;
-    const fl = state.floating;
-    const frame = currentFrameData();
-    for (let yy = 0; yy < fl.h; yy++) {
-      for (let xx = 0; xx < fl.w; xx++) {
-        const v = fl.data[yy * fl.w + xx];
-        if (v) setPixel(frame, fl.x + xx, fl.y + yy, v);
-      }
-    }
-    state.selection = { x: fl.x, y: fl.y, w: fl.w, h: fl.h };
-    state.floating = null;
+  function onCanvasDoubleClick(evt) {
+    if (state.tool !== "select") return;
+    const p = canvasToPixel(evt);
+    const frame = currentFrame();
+    const hitEl = hitTestTopElement(frame, p.x, p.y);
+    if (!hitEl) return;
+    drag = null;
+    state.selection = { type: "element", elementId: hitEl.id };
+    renderGroupsList();
+    syncStyleControlsFromSelection();
+    render();
+    updateStatusBar();
   }
 
-  function updateSelectionUI() {
-    $("#selectionActions").hidden = !state.selection;
-  }
-
-  // ações de seleção
-  function selCopy() {
+  function deleteSelection() {
+    const frame = currentFrame();
     if (!state.selection) return;
-    if (state.floating) commitFloating();
-    const sel = state.selection, frame = currentFrameData();
-    const data = new Uint8Array(sel.w * sel.h);
-    for (let y = 0; y < sel.h; y++) for (let x = 0; x < sel.w; x++) data[y * sel.w + x] = getPixel(frame, sel.x + x, sel.y + y);
-    state.clipboard = { w: sel.w, h: sel.h, data };
-  }
-  function selCut() {
-    if (!state.selection) return;
-    pushHistory();
-    selCopy();
-    const sel = state.selection, frame = currentFrameData();
-    for (let y = 0; y < sel.h; y++) for (let x = 0; x < sel.w; x++) setPixel(frame, sel.x + x, sel.y + y, 0);
-    render();
-  }
-  function selPaste() {
-    if (!state.clipboard) return;
-    pushHistory();
-    if (state.floating) commitFloating();
-    const cx = Math.max(0, Math.floor((state.width - state.clipboard.w) / 2));
-    const cy = Math.max(0, Math.floor((state.height - state.clipboard.h) / 2));
-    state.floating = { x: cx, y: cy, w: state.clipboard.w, h: state.clipboard.h, data: new Uint8Array(state.clipboard.data) };
-    state.selection = { x: cx, y: cy, w: state.clipboard.w, h: state.clipboard.h };
-    render();
-    updateSelectionUI();
-  }
-  function selDelete() {
-    if (!state.selection) return;
-    pushHistory();
-    if (state.floating) { state.floating = null; }
-    else {
-      const sel = state.selection, frame = currentFrameData();
-      for (let y = 0; y < sel.h; y++) for (let x = 0; x < sel.w; x++) setPixel(frame, sel.x + x, sel.y + y, 0);
+    if (state.selection.type === "element") {
+      frame.elements = frame.elements.filter((e) => e.id !== state.selection.elementId);
+    } else if (state.selection.type === "group") {
+      frame.elements = frame.elements.filter((e) => e.groupId !== state.selection.groupId);
+      frame.groups = frame.groups.filter((g) => g.id !== state.selection.groupId);
+      if (frame.activeGroupId === state.selection.groupId) frame.activeGroupId = frame.groups[0] ? frame.groups[0].id : null;
     }
-    render();
-  }
-  function selTransform(kind) {
-    if (!state.selection) return;
+    state.selection = null;
     pushHistory();
-    if (state.floating) commitFloating();
-    const sel = state.selection, frame = currentFrameData();
-    const data = new Uint8Array(sel.w * sel.h);
-    for (let y = 0; y < sel.h; y++) for (let x = 0; x < sel.w; x++) { data[y * sel.w + x] = getPixel(frame, sel.x + x, sel.y + y); setPixel(frame, sel.x + x, sel.y + y, 0); }
-
-    let newW = sel.w, newH = sel.h, out;
-    if (kind === "rotate") {
-      newW = sel.h; newH = sel.w;
-      out = new Uint8Array(newW * newH);
-      for (let y = 0; y < sel.h; y++) for (let x = 0; x < sel.w; x++) {
-        out[x * newW + (newW - 1 - y)] = data[y * sel.w + x];
-      }
-    } else if (kind === "fliph") {
-      out = new Uint8Array(sel.w * sel.h);
-      for (let y = 0; y < sel.h; y++) for (let x = 0; x < sel.w; x++) out[y * sel.w + (sel.w - 1 - x)] = data[y * sel.w + x];
-    } else if (kind === "flipv") {
-      out = new Uint8Array(sel.w * sel.h);
-      for (let y = 0; y < sel.h; y++) for (let x = 0; x < sel.w; x++) out[(sel.h - 1 - y) * sel.w + x] = data[y * sel.w + x];
-    }
-    state.floating = { x: sel.x, y: sel.y, w: newW, h: newH, data: out };
-    state.selection = { x: sel.x, y: sel.y, w: newW, h: newH };
-    render();
+    renderGroupsList(); render(); updateStatusBar(); syncStyleControlsFromSelection();
+  }
+  function duplicateSelection() {
+    const frame = currentFrame();
+    if (!state.selection || state.selection.type !== "element") return;
+    const el = getElementById(frame, state.selection.elementId);
+    if (!el) return;
+    const copy = { ...el, id: genId(), x: el.x + 6, y: el.y + 6 };
+    frame.elements.push(copy);
+    state.selection = { type: "element", elementId: copy.id };
+    pushHistory();
+    renderGroupsList(); render(); syncStyleControlsFromSelection();
+  }
+  function copyElement() {
+    if (!state.selection || state.selection.type !== "element") return;
+    const el = getElementById(currentFrame(), state.selection.elementId);
+    if (el) state.elementClipboard = { ...el };
+  }
+  function pasteElement() {
+    if (!state.elementClipboard) return;
+    const frame = currentFrame();
+    ensureActiveGroup(frame);
+    const copy = { ...state.elementClipboard, id: genId(), x: state.elementClipboard.x + 6, y: state.elementClipboard.y + 6, groupId: frame.activeGroupId };
+    frame.elements.push(copy);
+    state.selection = { type: "element", elementId: copy.id };
+    pushHistory();
+    renderGroupsList(); render(); syncStyleControlsFromSelection();
   }
 
   // ---------------------------------------------------------------------
-  // Texto (rasteriza via canvas para bitmap 1-bit)
+  // Texto (elemento vetorial rasterizado via canvas)
   // ---------------------------------------------------------------------
   let textOrigin = null;
-  function openTextOverlay(x, y, clientX, clientY) {
-    textOrigin = { x, y };
+  let textEditingId = null;
+  function positionTextOverlay(clientX, clientY) {
     const overlay = $("#textOverlay");
     overlay.hidden = false;
-    // posiciona com position:fixed a partir do ponto clicado, sem depender de scroll/zoom;
-    // depois ajusta para não vazar da janela (overlay é medido só após ficar visível).
     const ow = overlay.offsetWidth || 240, oh = overlay.offsetHeight || 90;
-    const left = Math.min(Math.max(4, clientX), window.innerWidth - ow - 4);
-    const top = Math.min(Math.max(4, clientY), window.innerHeight - oh - 4);
-    overlay.style.left = left + "px";
-    overlay.style.top = top + "px";
+    overlay.style.left = Math.min(Math.max(4, clientX), window.innerWidth - ow - 4) + "px";
+    overlay.style.top = Math.min(Math.max(4, clientY), window.innerHeight - oh - 4) + "px";
+  }
+  function openTextCreator(x, y, clientX, clientY) {
+    textOrigin = { x, y };
+    textEditingId = null;
+    positionTextOverlay(clientX, clientY);
     $("#textInput").value = "";
+    $("#textSize").value = 8;
     $("#textInput").focus();
   }
-  function closeTextOverlay() { $("#textOverlay").hidden = true; textOrigin = null; }
+  function openTextEditor(el) {
+    textEditingId = el.id;
+    textOrigin = { x: el.x, y: el.y };
+    const c = pixelCanvas(); const rect = c.getBoundingClientRect();
+    positionTextOverlay(rect.left + el.x * state.zoom, rect.top + el.y * state.zoom);
+    $("#textInput").value = el.text;
+    $("#textSize").value = el.fontSize;
+    $("#textInput").focus();
+    $("#textInput").select();
+  }
+  function closeTextOverlay() { $("#textOverlay").hidden = true; textOrigin = null; textEditingId = null; }
   function commitTextOverlay() {
     const text = $("#textInput").value;
-    if (!text || !textOrigin) { closeTextOverlay(); return; }
-    const size = parseInt($("#textSize").value, 10) || 8;
-    stampText(text, textOrigin.x, textOrigin.y, size);
-    closeTextOverlay();
-  }
-  function stampText(text, x, y, fontSize) {
-    pushHistory();
+    if (!text) { closeTextOverlay(); return; }
+    const fontSize = parseInt($("#textSize").value, 10) || 8;
     const off = document.createElement("canvas");
-    off.width = Math.max(state.width, 512);
-    off.height = fontSize * 2 + 8;
     const octx = off.getContext("2d");
-    octx.fillStyle = "#000"; octx.fillRect(0, 0, off.width, off.height);
-    octx.fillStyle = "#fff";
-    octx.textBaseline = "top";
     octx.font = `${fontSize}px monospace`;
-    octx.fillText(text, 0, 0);
-    const metrics = octx.measureText(text);
-    const tw = Math.max(1, Math.ceil(metrics.width));
-    const th = fontSize + 2;
-    const img = octx.getImageData(0, 0, tw, th);
-    const frame = currentFrameData();
-    for (let ty = 0; ty < th; ty++) {
-      for (let tx = 0; tx < tw; tx++) {
-        const lum = img.data[(ty * tw + tx) * 4]; // canal R (fundo preto/texto branco)
-        if (lum > 128) setPixel(frame, x + tx, y + ty, state.drawValue);
-      }
+    const w = Math.max(4, Math.ceil(octx.measureText(text).width));
+    const h = fontSize + 2;
+    const frame = currentFrame();
+    if (textEditingId) {
+      const el = getElementById(frame, textEditingId);
+      if (el) { el.text = text; el.fontSize = fontSize; el.w = w; el.h = h; state.selection = { type: "element", elementId: el.id }; }
+    } else {
+      ensureActiveGroup(frame);
+      const el = { id: genId(), type: "text", x: textOrigin.x, y: textOrigin.y, w, h, rotation: 0, text, fontSize, filled: true, strokeWidth: 1, radius: 0, value: state.drawValue, groupId: frame.activeGroupId };
+      frame.elements.push(el);
+      state.selection = { type: "element", elementId: el.id };
     }
+    pushHistory();
+    closeTextOverlay();
+    setTool("select");
+    renderGroupsList();
     render();
+    updateStatusBar();
   }
 
   // ---------------------------------------------------------------------
-  // Quadros / Animação
+  // Quadros / Animação (barra inferior)
   // ---------------------------------------------------------------------
   function renderFramesList() {
     const list = $("#framesList");
     list.innerHTML = "";
     state.frames.forEach((frame, i) => {
+      const flat = flattenFrame(frame);
       const item = document.createElement("div");
       item.className = "frame-item" + (i === state.currentFrame ? " active" : "");
       const thumb = document.createElement("canvas");
       thumb.width = state.width; thumb.height = state.height;
       const tctx = thumb.getContext("2d");
       const img = tctx.createImageData(state.width, state.height);
-      for (let p = 0; p < frame.length; p++) {
-        const o = p * 4, on = frame[p];
+      for (let p = 0; p < flat.length; p++) {
+        const o = p * 4, on = flat[p];
         img.data[o] = on ? 234 : 5; img.data[o + 1] = on ? 247 : 7; img.data[o + 2] = on ? 255 : 10; img.data[o + 3] = 255;
       }
       tctx.putImageData(img, 0, 0);
@@ -630,48 +834,54 @@
       meta.className = "frame-meta";
       meta.innerHTML = `<b>#${i + 1}</b><br>${state.durations[i]} ms`;
       item.append(thumb, meta);
-      item.addEventListener("click", () => { selectFrame(i); });
+      item.addEventListener("click", () => selectFrame(i));
       list.appendChild(item);
     });
   }
 
   function selectFrame(i) {
-    if (state.floating) commitFloating();
     state.currentFrame = i;
     state.selection = null;
-    updateSelectionUI();
     renderFramesList();
+    renderGroupsList();
     render();
     updateStatusBar();
+    syncStyleControlsFromSelection();
     $("#frameDuration").value = state.durations[i];
   }
 
+  function enableOnionSkinUI() {
+    state.onionSkin = true;
+    $("#toggleOnion").checked = true;
+  }
   function frameAdd() {
-    pushHistory();
     state.frames.splice(state.currentFrame + 1, 0, newFrame(state.width, state.height));
     state.durations.splice(state.currentFrame + 1, 0, state.durations[state.currentFrame] || 200);
+    enableOnionSkinUI();
     selectFrame(state.currentFrame + 1);
+    pushHistory();
   }
   function frameDup() {
-    pushHistory();
-    state.frames.splice(state.currentFrame + 1, 0, cloneFrame(currentFrameData()));
+    state.frames.splice(state.currentFrame + 1, 0, cloneFrame(currentFrame()));
     state.durations.splice(state.currentFrame + 1, 0, state.durations[state.currentFrame]);
+    enableOnionSkinUI();
     selectFrame(state.currentFrame + 1);
+    pushHistory();
   }
   function frameDel() {
     if (state.frames.length <= 1) return;
-    pushHistory();
     state.frames.splice(state.currentFrame, 1);
     state.durations.splice(state.currentFrame, 1);
     selectFrame(Math.max(0, state.currentFrame - 1));
+    pushHistory();
   }
   function frameMove(delta) {
     const i = state.currentFrame, j = i + delta;
     if (j < 0 || j >= state.frames.length) return;
-    pushHistory();
     [state.frames[i], state.frames[j]] = [state.frames[j], state.frames[i]];
     [state.durations[i], state.durations[j]] = [state.durations[j], state.durations[i]];
     selectFrame(j);
+    pushHistory();
   }
   function setCurrentFrameDuration(ms) {
     state.durations[state.currentFrame] = Math.max(20, ms | 0);
@@ -696,9 +906,85 @@
   }
 
   // ---------------------------------------------------------------------
+  // Grupos — painel lateral
+  // ---------------------------------------------------------------------
+  function renderGroupsList() {
+    const frame = currentFrame();
+    const activeG = frame.groups.find((g) => g.id === frame.activeGroupId);
+    $("#activeGroupLabel").textContent = "Grupo ativo: " + (activeG ? activeG.name : "—");
+    const list = $("#groupsList");
+    list.innerHTML = "";
+    frame.groups.forEach((g) => {
+      const count = frame.elements.filter((e) => e.groupId === g.id).length;
+      const item = document.createElement("div");
+      item.className = "group-item" + (g.id === frame.activeGroupId ? " active" : "");
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "group-name"; nameSpan.textContent = g.name;
+      nameSpan.title = "Duplo clique para renomear";
+      nameSpan.addEventListener("dblclick", (e) => {
+        e.stopPropagation();
+        const nv = prompt("Nome do grupo:", g.name);
+        if (nv) { g.name = nv; renderGroupsList(); }
+      });
+      const countSpan = document.createElement("span");
+      countSpan.className = "group-count"; countSpan.textContent = count;
+      const delBtn = document.createElement("button");
+      delBtn.className = "group-del"; delBtn.textContent = "✕"; delBtn.title = "Excluir grupo";
+      delBtn.addEventListener("click", (e) => { e.stopPropagation(); deleteGroup(g.id); });
+      item.append(nameSpan, countSpan, delBtn);
+      item.addEventListener("click", () => {
+        frame.activeGroupId = g.id;
+        if (count > 0) { state.selection = { type: "group", groupId: g.id }; setTool("select"); }
+        renderGroupsList(); render(); updateStatusBar(); syncStyleControlsFromSelection();
+      });
+      list.appendChild(item);
+    });
+    if (!frame.groups.length) list.innerHTML = '<p class="hint">Nenhum grupo ainda — crie uma forma ou clique em "Novo grupo".</p>';
+  }
+
+  // ---------------------------------------------------------------------
+  // Controles de estilo (espessura / preenchido / raio / cor) — refletem
+  // o elemento selecionado, ou servem de padrão para o próximo elemento.
+  // ---------------------------------------------------------------------
+  function withElementOrDefault(applyToElement, applyToDefault) {
+    const frame = currentFrame();
+    const el = state.selection && state.selection.type === "element" ? getElementById(frame, state.selection.elementId) : null;
+    if (el) applyToElement(el); else applyToDefault();
+  }
+  function syncStyleControlsFromSelection() {
+    const frame = currentFrame();
+    const el = state.selection && state.selection.type === "element" ? getElementById(frame, state.selection.elementId) : null;
+    if (el) {
+      $("#brushSize").value = el.strokeWidth || 1;
+      $("#brushSizeVal").textContent = (el.strokeWidth || 1) + "px";
+      $("#toggleFilled").checked = !!el.filled;
+      $("#cornerRadius").value = el.radius || 0;
+      $("#cornerRadiusVal").textContent = (el.radius || 0) + "px";
+      $("#colorOn").classList.toggle("active", el.value === 1);
+      $("#colorOff").classList.toggle("active", el.value === 0);
+      $("#radiusBlock").hidden = el.type !== "rect";
+      $("#filledBlock").hidden = !["rect", "circle", "triangle"].includes(el.type);
+      $("#elEditText").hidden = el.type !== "text";
+      $("#elementActions").hidden = false;
+    } else {
+      $("#brushSize").value = state.brushSize;
+      $("#brushSizeVal").textContent = state.brushSize + "px";
+      $("#toggleFilled").checked = state.filled;
+      $("#cornerRadius").value = state.cornerRadius;
+      $("#cornerRadiusVal").textContent = state.cornerRadius + "px";
+      $("#colorOn").classList.toggle("active", state.drawValue === 1);
+      $("#colorOff").classList.toggle("active", state.drawValue === 0);
+      $("#radiusBlock").hidden = state.tool !== "rect";
+      $("#filledBlock").hidden = !["rect", "circle", "triangle"].includes(state.tool);
+      $("#elEditText").hidden = true;
+      $("#elementActions").hidden = !(state.selection && state.selection.type === "element");
+    }
+  }
+
+  // ---------------------------------------------------------------------
   // Empacotamento de bitmap
   // ---------------------------------------------------------------------
-  function packHorizontal(frame, w, h) {
+  function packHorizontal(pixels, w, h) {
     const bytesPerRow = Math.ceil(w / 8);
     const out = new Uint8Array(bytesPerRow * h);
     for (let y = 0; y < h; y++) {
@@ -706,7 +992,7 @@
         let b = 0;
         for (let n = 0; n < 8; n++) {
           const x = bi * 8 + n;
-          const px = x < w ? frame[y * w + x] : 0;
+          const px = x < w ? pixels[y * w + x] : 0;
           b |= px << (7 - n);
         }
         out[y * bytesPerRow + bi] = b;
@@ -716,20 +1002,19 @@
   }
   function unpackHorizontal(bytes, w, h) {
     const bytesPerRow = Math.ceil(w / 8);
-    const frame = newFrame(w, h);
+    const pixels = new Uint8Array(w * h);
     for (let y = 0; y < h; y++) {
       for (let bi = 0; bi < bytesPerRow; bi++) {
         const b = bytes[y * bytesPerRow + bi] || 0;
         for (let n = 0; n < 8; n++) {
           const x = bi * 8 + n;
-          if (x < w) frame[y * w + x] = (b >> (7 - n)) & 1;
+          if (x < w) pixels[y * w + x] = (b >> (7 - n)) & 1;
         }
       }
     }
-    return frame;
+    return pixels;
   }
-
-  function packVertical(frame, w, h) {
+  function packVertical(pixels, w, h) {
     const pages = Math.ceil(h / 8);
     const out = new Uint8Array(w * pages);
     for (let p = 0; p < pages; p++) {
@@ -737,7 +1022,7 @@
         let b = 0;
         for (let n = 0; n < 8; n++) {
           const y = p * 8 + n;
-          const px = y < h ? frame[y * w + x] : 0;
+          const px = y < h ? pixels[y * w + x] : 0;
           b |= px << n;
         }
         out[p * w + x] = b;
@@ -747,20 +1032,19 @@
   }
   function unpackVertical(bytes, w, h) {
     const pages = Math.ceil(h / 8);
-    const frame = newFrame(w, h);
+    const pixels = new Uint8Array(w * h);
     for (let p = 0; p < pages; p++) {
       for (let x = 0; x < w; x++) {
         const b = bytes[p * w + x] || 0;
         for (let n = 0; n < 8; n++) {
           const y = p * 8 + n;
-          if (y < h) frame[y * w + x] = (b >> n) & 1;
+          if (y < h) pixels[y * w + x] = (b >> n) & 1;
         }
       }
     }
-    return frame;
+    return pixels;
   }
-
-  function packXBM(frame, w, h) {
+  function packXBM(pixels, w, h) {
     const bytesPerRow = Math.ceil(w / 8);
     const out = new Uint8Array(bytesPerRow * h);
     for (let y = 0; y < h; y++) {
@@ -768,21 +1052,16 @@
         let b = 0;
         for (let n = 0; n < 8; n++) {
           const x = bi * 8 + n;
-          const px = x < w ? frame[y * w + x] : 0;
-          b |= px << n; // XBM: LSB = pixel mais à esquerda
+          const px = x < w ? pixels[y * w + x] : 0;
+          b |= px << n;
         }
         out[y * bytesPerRow + bi] = b;
       }
     }
     return out;
   }
-
-  function packFrame(frame, w, h, format) {
-    return format === "vertical" ? packVertical(frame, w, h) : packHorizontal(frame, w, h);
-  }
-  function unpackFrame(bytes, w, h, format) {
-    return format === "vertical" ? unpackVertical(bytes, w, h) : unpackHorizontal(bytes, w, h);
-  }
+  function packFrame(pixels, w, h, format) { return format === "vertical" ? packVertical(pixels, w, h) : packHorizontal(pixels, w, h); }
+  function unpackFrame(bytes, w, h, format) { return format === "vertical" ? unpackVertical(bytes, w, h) : unpackHorizontal(bytes, w, h); }
 
   function bytesToHexArray(bytes, perLine) {
     perLine = perLine || 16;
@@ -793,7 +1072,6 @@
     }
     return lines.join("\n");
   }
-
   function safeIdent(name) {
     return (name || "pixelart").replace(/[^a-zA-Z0-9_]/g, "_").replace(/^(\d)/, "_$1") || "pixelart";
   }
@@ -803,7 +1081,7 @@
   // ---------------------------------------------------------------------
   function generateHeader(name, format, allFrames) {
     const ident = safeIdent(name);
-    const frames = allFrames ? state.frames : [currentFrameData()];
+    const frames = allFrames ? state.frames : [currentFrame()];
     const durations = allFrames ? state.durations : [state.durations[state.currentFrame]];
     const w = state.width, h = state.height;
     let out = `// Gerado por PixelOLED Studio Web\n`;
@@ -811,7 +1089,7 @@
     out += `#pragma once\n#include <Arduino.h>\n\n`;
     out += `#define ${ident.toUpperCase()}_WIDTH  ${w}\n#define ${ident.toUpperCase()}_HEIGHT ${h}\n#define ${ident.toUpperCase()}_FRAME_COUNT ${frames.length}\n\n`;
     frames.forEach((f, i) => {
-      const bytes = packFrame(f, w, h, format);
+      const bytes = packFrame(flattenFrame(f), w, h, format);
       out += `const uint8_t ${ident}_frame${i}[] PROGMEM = {\n${bytesToHexArray(bytes)}\n};\n\n`;
     });
     if (frames.length > 1) {
@@ -820,10 +1098,9 @@
     }
     return out;
   }
-
   function generateIno(name, allFrames, i2cAddr, sda, scl) {
     const ident = safeIdent(name);
-    const frames = allFrames ? state.frames : [currentFrameData()];
+    const frames = allFrames ? state.frames : [currentFrame()];
     const durations = allFrames ? state.durations : [state.durations[state.currentFrame]];
     const w = state.width, h = state.height;
     let out = `/*
@@ -852,7 +1129,7 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
 
 `;
     frames.forEach((f, i) => {
-      const bytes = packFrame(f, w, h, "horizontal");
+      const bytes = packFrame(flattenFrame(f), w, h, "horizontal");
       out += `const uint8_t ${ident}_frame${i}[] PROGMEM = {\n${bytesToHexArray(bytes)}\n};\n\n`;
     });
     if (frames.length > 1) {
@@ -868,18 +1145,16 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
     }
     return out;
   }
-
   function generateXBM(name) {
     const ident = safeIdent(name);
     const w = state.width, h = state.height;
-    const bytes = packXBM(currentFrameData(), w, h);
+    const bytes = packXBM(flattenFrame(currentFrame()), w, h);
     let out = `#define ${ident}_width ${w}\n#define ${ident}_height ${h}\n`;
     out += `static unsigned char ${ident}_bits[] = {\n${bytesToHexArray(bytes)}\n};\n`;
     return out;
   }
-
   function exportPNG(scale, allFrames) {
-    const frames = allFrames ? state.frames : [currentFrameData()];
+    const frames = allFrames ? state.frames : [currentFrame()];
     const w = state.width, h = state.height;
     const canvas = document.createElement("canvas");
     canvas.width = w * scale * frames.length;
@@ -887,12 +1162,13 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
     const ctx = canvas.getContext("2d");
     ctx.imageSmoothingEnabled = false;
     frames.forEach((f, i) => {
+      const flat = flattenFrame(f);
       const off = document.createElement("canvas");
       off.width = w; off.height = h;
       const octx = off.getContext("2d");
       const img = octx.createImageData(w, h);
-      for (let p = 0; p < f.length; p++) {
-        const o = p * 4, on = f[p];
+      for (let p = 0; p < flat.length; p++) {
+        const o = p * 4, on = flat[p];
         img.data[o] = on ? 255 : 0; img.data[o + 1] = on ? 255 : 0; img.data[o + 2] = on ? 255 : 0; img.data[o + 3] = 255;
       }
       octx.putImageData(img, 0, 0);
@@ -916,6 +1192,8 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
   // Importação / conversão de imagem
   // ---------------------------------------------------------------------
   const imgQueue = { files: [], index: 0 };
+  let currentImgEl = null;
+  let lastImportedBits = null;
 
   function startImageImport(fileList) {
     imgQueue.files = Array.from(fileList);
@@ -924,7 +1202,6 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
     $("#imageModal").hidden = false;
     loadNextQueuedImage();
   }
-  let currentImgEl = null;
   function loadNextQueuedImage() {
     if (imgQueue.index >= imgQueue.files.length) { $("#imageModal").hidden = true; return; }
     const file = imgQueue.files[imgQueue.index];
@@ -933,7 +1210,6 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
     img.onload = () => { currentImgEl = img; updateImagePreview(); };
     img.src = URL.createObjectURL(file);
   }
-
   function updateImagePreview() {
     if (!currentImgEl) return;
     const srcC = $("#imgPreviewSrc");
@@ -948,7 +1224,7 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
     octx.fillStyle = "#000"; octx.fillRect(0, 0, w, h);
 
     const iw = currentImgEl.width, ih = currentImgEl.height;
-    let dw, dh, dx, dy, sx = 0, sy = 0, sw = iw, sh = ih;
+    let dw, dh, dx, dy;
     if (fitMode === "stretch") { dw = w; dh = h; dx = 0; dy = 0; }
     else if (fitMode === "cover") {
       const scale = Math.max(w / iw, h / ih);
@@ -957,7 +1233,7 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
       const scale = Math.min(w / iw, h / ih);
       dw = iw * scale; dh = ih * scale; dx = (w - dw) / 2; dy = (h - dh) / 2;
     }
-    octx.drawImage(currentImgEl, sx, sy, sw, sh, dx, dy, dw, dh);
+    octx.drawImage(currentImgEl, 0, 0, iw, ih, dx, dy, dw, dh);
 
     const imgData = octx.getImageData(0, 0, w, h);
     const gray = new Float32Array(w * h);
@@ -968,9 +1244,7 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
     const invert = $("#imgInvert").checked;
     const threshold = parseInt($("#imgThreshold").value, 10);
     const dither = $("#imgDither").checked;
-    let bits;
-    if (dither) bits = floydSteinberg(gray, w, h, threshold);
-    else bits = thresholdOnly(gray, w, h, threshold);
+    let bits = dither ? floydSteinberg(gray, w, h, threshold) : thresholdOnly(gray, w, h, threshold);
     if (invert) for (let i = 0; i < bits.length; i++) bits[i] = bits[i] ? 0 : 1;
 
     lastImportedBits = bits;
@@ -984,8 +1258,6 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
     }
     octx2.putImageData(outImg, 0, 0);
   }
-  let lastImportedBits = null;
-
   function thresholdOnly(gray, w, h, threshold) {
     const out = new Uint8Array(w * h);
     for (let i = 0; i < gray.length; i++) out[i] = gray[i] >= threshold ? 1 : 0;
@@ -1009,18 +1281,19 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
     }
     return out;
   }
-
   function applyImportedBits(target) {
     if (!lastImportedBits) return;
-    pushHistory();
     if (target === "current") {
-      state.frames[state.currentFrame] = Uint8Array.from(lastImportedBits);
+      currentFrame().pixels = Uint8Array.from(lastImportedBits);
     } else if (target === "new") {
-      state.frames.splice(state.currentFrame + 1, 0, Uint8Array.from(lastImportedBits));
+      const nf = newFrame(state.width, state.height);
+      nf.pixels = Uint8Array.from(lastImportedBits);
+      state.frames.splice(state.currentFrame + 1, 0, nf);
       state.durations.splice(state.currentFrame + 1, 0, 200);
       state.currentFrame++;
     }
-    renderFramesList(); render(); updateStatusBar();
+    pushHistory();
+    renderFramesList(); renderGroupsList(); render(); updateStatusBar();
     imgQueue.index++;
     loadNextQueuedImage();
   }
@@ -1031,11 +1304,16 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
   function saveProjectJSON() {
     const data = {
       type: "pixeloled-studio-project",
-      version: 1,
+      version: 2,
       width: state.width,
       height: state.height,
       durations: state.durations,
-      frames: state.frames.map((f) => Array.from(f)),
+      frames: state.frames.map((f) => ({
+        pixels: Array.from(f.pixels),
+        elements: f.elements,
+        groups: f.groups,
+        activeGroupId: f.activeGroupId,
+      })),
     };
     downloadBlob(JSON.stringify(data), `${safeIdent("projeto")}.json`, "application/json");
   }
@@ -1046,10 +1324,19 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
         const data = JSON.parse(reader.result);
         if (!data.width || !data.height || !Array.isArray(data.frames)) throw new Error("formato inválido");
         state.width = data.width; state.height = data.height;
-        state.frames = data.frames.map((arr) => Uint8Array.from(arr));
+        const isV1 = data.frames.length && Array.isArray(data.frames[0]);
+        state.frames = data.frames.map((f) => {
+          if (isV1) return { pixels: Uint8Array.from(f), elements: [], groups: [], activeGroupId: null };
+          return {
+            pixels: Uint8Array.from(f.pixels || []),
+            elements: (f.elements || []).map((e) => ({ ...e })),
+            groups: (f.groups || []).map((g) => ({ ...g })),
+            activeGroupId: f.activeGroupId || null,
+          };
+        });
         state.durations = data.durations && data.durations.length === state.frames.length ? data.durations.slice() : state.frames.map(() => 200);
-        state.currentFrame = 0; state.selection = null; state.floating = null;
-        resizeCanvases(); renderFramesList(); render(); updateStatusBar();
+        state.currentFrame = 0; state.selection = null;
+        resizeCanvases(); renderFramesList(); renderGroupsList(); render(); updateStatusBar(); syncStyleControlsFromSelection();
         history.stack = []; history.index = -1; pushHistory();
       } catch (e) {
         alert("Não foi possível abrir o projeto: " + e.message);
@@ -1057,7 +1344,6 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
     };
     reader.readAsText(file);
   }
-
   function downloadBlob(content, filename, mime) {
     const blob = content instanceof Blob ? content : new Blob([content], { type: mime || "text/plain" });
     const url = URL.createObjectURL(blob);
@@ -1070,6 +1356,7 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
   // ---------------------------------------------------------------------
   // Exportar (modal)
   // ---------------------------------------------------------------------
+  let lastPngCanvas = null;
   function updateExportModalVisibility() {
     const fmt = $("#exportFormat").value;
     $("#rowFormatBits").hidden = !(fmt === "header");
@@ -1090,15 +1377,13 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
       text = generateXBM(name);
     } else if (fmt === "png") {
       const scale = parseInt($("#pngScale").value, 10) || 6;
-      const canvas = exportPNG(scale, allFrames);
-      lastPngCanvas = canvas;
+      lastPngCanvas = exportPNG(scale, allFrames);
       $("#exportOutput").value = "(pré-visualização binária — use \"Baixar arquivo\" para salvar o PNG)";
       return;
     }
     lastPngCanvas = null;
     $("#exportOutput").value = text;
   }
-  let lastPngCanvas = null;
   function doExportDownload() {
     const fmt = $("#exportFormat").value;
     const name = safeIdent($("#exportName").value || "pixelart");
@@ -1107,8 +1392,7 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
       lastPngCanvas.toBlob((blob) => downloadBlob(blob, `${name}.png`));
       return;
     }
-    const text = $("#exportOutput").value;
-    if (!text) { generateExport(); }
+    if (!$("#exportOutput").value) generateExport();
     const ext = fmt === "ino" ? "ino" : fmt === "header" ? "h" : "xbm";
     downloadBlob($("#exportOutput").value, `${name}.${ext}`, "text/plain");
   }
@@ -1118,33 +1402,64 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
   }
 
   // ---------------------------------------------------------------------
+  // Ferramentas / UI geral
+  // ---------------------------------------------------------------------
+  function setTool(tool) {
+    state.tool = tool;
+    syncToolButtonUI();
+    if (tool !== "select") state.selection = null;
+    syncStyleControlsFromSelection();
+    render();
+    updateStatusBar();
+  }
+  function syncToolButtonUI() {
+    $all(".tool-btn").forEach((b) => b.classList.toggle("active", b.dataset.tool === state.tool));
+  }
+
+  // ---------------------------------------------------------------------
   // Wiring de UI
   // ---------------------------------------------------------------------
   function init() {
     newProject(128, 64, true);
     history.stack = []; history.index = -1; pushHistory();
 
-    $all(".tool-btn").forEach((btn) => btn.addEventListener("click", () => {
-      $all(".tool-btn").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      state.tool = btn.dataset.tool;
-      $("#selectionActions").hidden = state.tool !== "select" || !state.selection;
-      if (state.tool !== "select" && state.floating) commitFloating();
-      render();
-    }));
+    $all(".tool-btn").forEach((btn) => btn.addEventListener("click", () => setTool(btn.dataset.tool)));
 
     $("#brushSize").addEventListener("input", (e) => {
-      state.brushSize = parseInt(e.target.value, 10);
-      $("#brushSizeVal").textContent = state.brushSize + "px";
+      const v = parseInt(e.target.value, 10);
+      $("#brushSizeVal").textContent = v + "px";
+      withElementOrDefault((el) => { el.strokeWidth = v; if (el.type === "line") el.h = Math.max(v, 6); render(); }, () => { state.brushSize = v; });
+    });
+    $("#brushSize").addEventListener("change", () => { if (state.selection && state.selection.type === "element") pushHistory(); });
+
+    $("#toggleFilled").addEventListener("change", (e) => {
+      const v = e.target.checked;
+      withElementOrDefault((el) => { el.filled = v; pushHistory(); render(); }, () => { state.filled = v; });
     });
 
-    $("#colorOn").addEventListener("click", () => setDrawColor(1));
-    $("#colorOff").addEventListener("click", () => setDrawColor(0));
+    $("#cornerRadius").addEventListener("input", (e) => {
+      const v = parseInt(e.target.value, 10);
+      $("#cornerRadiusVal").textContent = v + "px";
+      withElementOrDefault((el) => { el.radius = v; render(); }, () => { state.cornerRadius = v; });
+    });
+    $("#cornerRadius").addEventListener("change", () => { if (state.selection && state.selection.type === "element") pushHistory(); });
+
     function setDrawColor(v) {
-      state.drawValue = v;
+      withElementOrDefault((el) => { el.value = v; pushHistory(); render(); }, () => { state.drawValue = v; });
       $("#colorOn").classList.toggle("active", v === 1);
       $("#colorOff").classList.toggle("active", v === 0);
     }
+    $("#colorOn").addEventListener("click", () => setDrawColor(1));
+    $("#colorOff").addEventListener("click", () => setDrawColor(0));
+
+    $("#elDuplicate").addEventListener("click", duplicateSelection);
+    $("#elDelete").addEventListener("click", deleteSelection);
+    $("#elEditText").addEventListener("click", () => {
+      if (state.selection && state.selection.type === "element") {
+        const el = getElementById(currentFrame(), state.selection.elementId);
+        if (el && el.type === "text") openTextEditor(el);
+      }
+    });
 
     $("#toggleGrid").addEventListener("change", (e) => { state.showGrid = e.target.checked; render(); });
     $("#toggleOnion").addEventListener("change", (e) => { state.onionSkin = e.target.checked; render(); });
@@ -1153,13 +1468,13 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
     c.addEventListener("pointerdown", (e) => { c.setPointerCapture(e.pointerId); onPointerDown(e); });
     c.addEventListener("pointermove", onPointerMove);
     c.addEventListener("pointerup", onPointerUp);
+    c.addEventListener("dblclick", onCanvasDoubleClick);
     c.addEventListener("contextmenu", (e) => e.preventDefault());
     c.addEventListener("mousedown", (e) => {
       if (e.button === 2 && (state.tool === "pencil" || state.tool === "eraser")) {
-        pushHistory();
-        const { x, y } = canvasToPixel(e);
-        stampBrush(currentFrameData(), x, y, state.brushSize, 0);
-        drag = { tool: state.tool, last: { x, y }, val: 0 };
+        const p = canvasToPixel(e);
+        stampBrush(currentFrame().pixels, p.ix, p.iy, state.brushSize, 0);
+        drag = { mode: "paint", last: { x: p.ix, y: p.iy }, val: 0 };
         render();
       }
     });
@@ -1179,14 +1494,6 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
     $("#btnUndo").addEventListener("click", undo);
     $("#btnRedo").addEventListener("click", redo);
 
-    $("#selCopy").addEventListener("click", selCopy);
-    $("#selCut").addEventListener("click", selCut);
-    $("#selPaste").addEventListener("click", selPaste);
-    $("#selDelete").addEventListener("click", selDelete);
-    $("#selRotate").addEventListener("click", () => selTransform("rotate"));
-    $("#selFlipH").addEventListener("click", () => selTransform("fliph"));
-    $("#selFlipV").addEventListener("click", () => selTransform("flipv"));
-
     $("#textCommit").addEventListener("click", commitTextOverlay);
     $("#textCancel").addEventListener("click", closeTextOverlay);
     $("#textInput").addEventListener("keydown", (e) => { if (e.key === "Enter") commitTextOverlay(); if (e.key === "Escape") closeTextOverlay(); });
@@ -1201,6 +1508,8 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
       resizeProjectTo(w, h);
     });
 
+    $("#groupNew").addEventListener("click", createNewGroup);
+
     $("#frameAdd").addEventListener("click", frameAdd);
     $("#frameDup").addEventListener("click", frameDup);
     $("#frameDel").addEventListener("click", frameDel);
@@ -1211,6 +1520,11 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
       $("#frameDuration").value = btn.dataset.ms;
       setCurrentFrameDuration(parseInt(btn.dataset.ms, 10));
     }));
+    $("#framesToggle").addEventListener("click", () => {
+      const bar = $("#framesBar");
+      bar.classList.toggle("collapsed");
+      $("#framesToggle").textContent = bar.classList.contains("collapsed") ? "▸" : "▾";
+    });
 
     $("#btnNew").addEventListener("click", () => { if (confirm("Criar novo projeto? Alterações não salvas serão perdidas.")) newProject(state.width, state.height); });
     $("#btnSaveProject").addEventListener("click", saveProjectJSON);
@@ -1218,10 +1532,7 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
 
     $("#fileImportImage").addEventListener("change", (e) => { if (e.target.files.length) startImageImport(e.target.files); e.target.value = ""; });
     ["imgFitMode", "imgDither", "imgInvert", "imgThreshold"].forEach((id) => {
-      $("#" + id).addEventListener("input", () => {
-        $("#imgThresholdVal").textContent = $("#imgThreshold").value;
-        updateImagePreview();
-      });
+      $("#" + id).addEventListener("input", () => { $("#imgThresholdVal").textContent = $("#imgThreshold").value; updateImagePreview(); });
     });
     $("#imgApplyCurrent").addEventListener("click", () => applyImportedBits("current"));
     $("#imgApplyNewFrame").addEventListener("click", () => applyImportedBits("new"));
@@ -1240,19 +1551,22 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
         $("#carrayInfo").textContent = `Bytes insuficientes: encontrados ${bytes.length}, necessários ${bytesPerFrame} por quadro.`;
         return;
       }
-      pushHistory();
       if (w !== state.width || h !== state.height) { state.width = w; state.height = h; resizeCanvases(); }
       const framesFound = Math.min(nFrames, Math.floor(bytes.length / bytesPerFrame));
       const newFrames = [];
       for (let i = 0; i < framesFound; i++) {
         const slice = bytes.slice(i * bytesPerFrame, (i + 1) * bytesPerFrame);
-        newFrames.push(unpackFrame(Uint8Array.from(slice), w, h, format));
+        const nf = newFrame(w, h);
+        nf.pixels = unpackFrame(Uint8Array.from(slice), w, h, format);
+        newFrames.push(nf);
       }
       state.frames = newFrames;
       state.durations = newFrames.map(() => 200);
       state.currentFrame = 0;
+      state.selection = null;
+      pushHistory();
       $("#carrayInfo").textContent = `Importado(s) ${framesFound} quadro(s) de ${w}x${h}.`;
-      renderFramesList(); render(); updateStatusBar();
+      renderFramesList(); renderGroupsList(); render(); updateStatusBar();
       setTimeout(() => { $("#carrayModal").hidden = true; }, 400);
     });
 
@@ -1267,22 +1581,19 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
       if (document.activeElement && ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") { e.preventDefault(); if (e.shiftKey) redo(); else undo(); }
       else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") { e.preventDefault(); redo(); }
-      else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") { selCopy(); }
-      else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "x") { selCut(); }
-      else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v") { selPaste(); }
-      else if (e.key === "Delete" || e.key === "Backspace") { if (state.selection) { e.preventDefault(); selDelete(); } }
+      else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "d") { e.preventDefault(); duplicateSelection(); }
+      else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") { copyElement(); }
+      else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v") { pasteElement(); }
+      else if (e.key === "Delete" || e.key === "Backspace") { if (state.selection) { e.preventDefault(); deleteSelection(); } }
+      else if (e.key === "Escape") { state.selection = null; renderGroupsList(); syncStyleControlsFromSelection(); render(); }
       else if (e.key === "p") setTool("pencil");
       else if (e.key === "e") setTool("eraser");
       else if (e.key === "l") setTool("line");
       else if (e.key === "m") setTool("select");
     });
-    function setTool(tool) {
-      const btn = document.querySelector(`.tool-btn[data-tool="${tool}"]`);
-      if (btn) btn.click();
-    }
 
-    window.addEventListener("resize", () => {});
-    updateSelectionUI();
+    updateExportModalVisibility();
+    syncStyleControlsFromSelection();
   }
 
   document.addEventListener("DOMContentLoaded", init);

@@ -8,10 +8,12 @@ O código gerado é pronto para uso em **ESP32** (e Arduino em geral) com as bib
 
 ## ✨ Funcionalidades
 
-- **Editor pixel a pixel** com lápis, borracha, linha, retângulo (contorno/preenchido), círculo/elipse (contorno/preenchido), triângulo (contorno/preenchido), balde de tinta e ferramenta de texto (renderiza qualquer fonte do sistema, inclusive acentos, e converte para 1‑bit).
-- **Seleção**: copiar, recortar, colar, mover, apagar, girar 90° e espelhar (H/V).
+- **Editor híbrido raster + vetorial**: lápis, borracha e balde de tinta pintam pixels soltos; linha, retângulo, círculo e triângulo criam **elementos editáveis** (não pixels fixos) que continuam ajustáveis depois de desenhados.
+- **Elementos editáveis**: com a ferramenta Seleção, clique numa forma para selecionar o **grupo inteiro** (arraste para mover tudo junto) ou dê um **duplo clique** para editar só aquele elemento — arrastar para mover, alça verde para **girar**, alças azuis para **redimensionar** (segure **Shift** para manter largura/altura iguais, tipo quadrado/círculo perfeito). Cada elemento tem espessura de linha, opção **preenchido ou só contorno**, e **raio de borda** (cantos arredondados) para retângulos.
+- **Grupos**: toda forma criada entra no grupo ativo; use "+ Novo grupo" para começar a agrupar outras formas separadamente. Grupos podem ser renomeados (duplo clique no nome) ou excluídos.
+- **Texto** como elemento vetorial (mover/girar/redimensionar como qualquer forma), renderizado a partir de qualquer fonte do sistema (inclusive acentos) e convertido para 1-bit.
 - **Resoluções**: presets 128×64 e 128×32 (padrão SSD1306), ou resolução customizada.
-- **Animação por quadros**: quantidade ilimitada de quadros, duração individual configurável (ms), reordenar, duplicar, excluir, *onion skin* e pré-visualização com play/pause.
+- **Animação por quadros**: barra inferior com miniaturas dos quadros (pode ser **minimizada** para ganhar espaço de tela), quantidade ilimitada de quadros, duração individual configurável (ms), reordenar, duplicar, excluir e pré-visualização com play/pause. **Onion skin**: ao criar um quadro novo, o quadro anterior aparece automaticamente em transparência numa cor diferente (âmbar) sobre o quadro atual (branco), para facilitar animar quadro a quadro vendo o antes/depois.
 - **Conversão real de imagens**: importe PNG/JPG/etc., com modos de ajuste (conter/cobrir/esticar), *dithering* Floyd–Steinberg, limiar (threshold) ajustável e inversão — cada imagem pode virar o quadro atual ou um novo quadro (inclusive importando várias imagens em lote para montar uma animação).
 - **Importação de código C existente**: cole um array de bytes (`0x..`) já usado em outro projeto e ele é decodificado de volta para pixels editáveis.
 - **Exportação para ESP32/Arduino**:
@@ -41,10 +43,11 @@ Não precisa de instalação. Duas opções:
 ## 🎨 Fluxo básico
 
 1. Escolha a resolução do seu display (128×64 ou 128×32) no painel **Tela**.
-2. Desenhe com as ferramentas da barra lateral, ou clique em **Importar imagem** para converter uma foto/logo em bitmap.
-3. Para animações, use o painel **Quadros**: adicione/duplique quadros e defina a duração de cada um. Use **Reproduzir** para conferir o resultado.
-4. Clique em **Exportar código…**, escolha o formato (sketch `.ino` completo é o mais rápido para testar), ajuste nome da variável, endereço I²C e pinos SDA/SCL do seu ESP32, e baixe o arquivo.
-5. Abra o `.ino` na Arduino IDE, instale as bibliotecas **Adafruit GFX** e **Adafruit SSD1306** pelo Gerenciador de Bibliotecas, selecione sua placa ESP32 e faça o upload.
+2. Desenhe com as ferramentas da barra lateral (lápis/borracha/balde para pixels soltos, ou linha/retângulo/círculo/triângulo/texto para elementos editáveis), ou clique em **Importar imagem** para converter uma foto/logo em bitmap.
+3. Use a ferramenta **Seleção** para reposicionar formas: clique para selecionar o grupo (mover tudo junto) ou duplo clique para editar só um elemento (mover/girar/redimensionar/raio de borda). Ajuste espessura, preenchido e raio de borda no painel esquerdo — eles editam o elemento selecionado ao vivo.
+4. Para animações, use a barra **Quadros** no rodapé (pode minimizar com o botão ▾): adicione/duplique quadros e defina a duração de cada um. O quadro anterior aparece em âmbar semitransparente (onion skin) para guiar a animação. Use **Reproduzir** para conferir o resultado.
+5. Clique em **Exportar código…**, escolha o formato (sketch `.ino` completo é o mais rápido para testar), ajuste nome da variável, endereço I²C e pinos SDA/SCL do seu ESP32, e baixe o arquivo.
+6. Abra o `.ino` na Arduino IDE, instale as bibliotecas **Adafruit GFX** e **Adafruit SSD1306** pelo Gerenciador de Bibliotecas, selecione sua placa ESP32 e faça o upload.
 
 ## 🔌 Ligação do display (ESP32 + SSD1306 I²C)
 

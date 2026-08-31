@@ -36,22 +36,29 @@
       <div class="tool-group" id="toolButtons">
         <button class="tool-btn active" data-tool="pencil" title="Lápis (P)">✏️<span>Lápis</span></button>
         <button class="tool-btn" data-tool="eraser" title="Borracha (E)">🧹<span>Borracha</span></button>
+        <button class="tool-btn" data-tool="bucket" title="Balde de tinta (preenchimento)">🪣<span>Balde</span></button>
         <button class="tool-btn" data-tool="line" title="Linha (L)">📏<span>Linha</span></button>
         <button class="tool-btn" data-tool="rect" title="Retângulo">▭<span>Retân.</span></button>
-        <button class="tool-btn" data-tool="rectFill" title="Retângulo preenchido">▬<span>Ret. cheio</span></button>
         <button class="tool-btn" data-tool="circle" title="Círculo/Elipse">◯<span>Círculo</span></button>
-        <button class="tool-btn" data-tool="circleFill" title="Círculo preenchido">⬤<span>Círc. cheio</span></button>
         <button class="tool-btn" data-tool="triangle" title="Triângulo">△<span>Triâng.</span></button>
-        <button class="tool-btn" data-tool="triangleFill" title="Triângulo preenchido">▲<span>Tri. cheio</span></button>
-        <button class="tool-btn" data-tool="bucket" title="Balde de tinta (preenchimento)">🪣<span>Balde</span></button>
         <button class="tool-btn" data-tool="text" title="Texto">🔤<span>Texto</span></button>
-        <button class="tool-btn" data-tool="select" title="Selecionar/Mover (M)">⬚<span>Seleção</span></button>
+        <button class="tool-btn" data-tool="select" title="Selecionar/Mover/Editar (M)">⬚<span>Seleção</span></button>
       </div>
 
       <div class="panel-block">
         <label>Espessura</label>
         <input type="range" id="brushSize" min="1" max="8" value="1">
         <span id="brushSizeVal">1px</span>
+      </div>
+
+      <div class="panel-block" id="filledBlock">
+        <label class="checkline"><input type="checkbox" id="toggleFilled"> Preenchido</label>
+      </div>
+
+      <div class="panel-block" id="radiusBlock" hidden>
+        <label>Raio de borda</label>
+        <input type="range" id="cornerRadius" min="0" max="40" value="0">
+        <span id="cornerRadiusVal">0px</span>
       </div>
 
       <div class="panel-block" id="colorToggleBlock">
@@ -62,22 +69,18 @@
         </div>
       </div>
 
-      <div class="panel-block" id="selectionActions" hidden>
-        <label>Seleção</label>
+      <div class="panel-block" id="elementActions" hidden>
+        <label>Elemento selecionado</label>
         <div class="grid2">
-          <button id="selCopy" title="Copiar (Ctrl+C)">Copiar</button>
-          <button id="selCut" title="Recortar (Ctrl+X)">Recortar</button>
-          <button id="selPaste" title="Colar (Ctrl+V)">Colar</button>
-          <button id="selDelete" title="Apagar (Del)">Apagar</button>
-          <button id="selRotate" title="Girar 90°">Girar 90°</button>
-          <button id="selFlipH" title="Espelhar horizontal">Espelhar H</button>
-          <button id="selFlipV" title="Espelhar vertical">Espelhar V</button>
+          <button id="elDuplicate" title="Duplicar (Ctrl+D)">Duplicar</button>
+          <button id="elDelete" title="Excluir (Del)">Excluir</button>
         </div>
+        <button id="elEditText" hidden>Editar texto</button>
       </div>
 
       <div class="panel-block">
         <label class="checkline"><input type="checkbox" id="toggleGrid" checked> Grade</label>
-        <label class="checkline"><input type="checkbox" id="toggleOnion"> Onion skin</label>
+        <label class="checkline"><input type="checkbox" id="toggleOnion" checked> Onion skin</label>
       </div>
     </aside>
 
@@ -107,6 +110,7 @@
         <span id="statusSize">128×64px</span>
         <span id="statusBytes">1024 bytes/quadro</span>
         <span id="statusFrame">Quadro 1/1</span>
+        <span id="statusSelection"></span>
       </div>
     </section>
 
@@ -125,31 +129,42 @@
         <p class="hint">Alterar a resolução redimensiona a área de desenho (o conteúdo atual pode ser cortado).</p>
       </div>
 
-      <div class="panel-section" id="framesPanel">
-        <h3>Quadros (Animação)</h3>
-        <div id="framesList"></div>
-        <div class="grid2">
-          <button id="frameAdd">+ Novo</button>
-          <button id="frameDup">Duplicar</button>
-          <button id="frameDel">Excluir</button>
-        </div>
-        <div class="grid2">
-          <button id="frameMoveUp">◀ Mover</button>
-          <button id="frameMoveDown">Mover ▶</button>
-        </div>
-        <div class="panel-block">
-          <label>Duração do quadro atual (ms)</label>
-          <div class="grid4">
-            <button class="dur-btn" data-ms="100">100</button>
-            <button class="dur-btn" data-ms="200">200</button>
-            <button class="dur-btn" data-ms="500">500</button>
-            <button class="dur-btn" data-ms="1000">1000</button>
-          </div>
-          <input type="number" id="frameDuration" min="20" max="10000" value="200">
-        </div>
+      <div class="panel-section" id="groupsPanel">
+        <h3>Grupos</h3>
+        <p class="hint">Toda caixa/linha/forma criada entra no grupo ativo. Crie um grupo novo para começar a agrupar outras formas separadamente.</p>
+        <div id="activeGroupLabel" class="active-group-label">Grupo ativo: —</div>
+        <button id="groupNew" class="wide-btn">+ Novo grupo</button>
+        <div id="groupsList"></div>
+        <p class="hint">Clique numa forma no canvas para selecionar o grupo inteiro (arraste para mover tudo junto). Dê um duplo clique para editar só aquele elemento (mover, girar, redimensionar, raio de borda).</p>
       </div>
     </aside>
   </div>
+
+  <section id="framesBar">
+    <div id="framesBarHeader">
+      <button id="framesToggle" title="Minimizar/expandir quadros">▾</button>
+      <h3>Quadros (Animação)</h3>
+      <span class="sep"></span>
+      <button id="frameAdd">+ Novo</button>
+      <button id="frameDup">Duplicar</button>
+      <button id="frameDel">Excluir</button>
+      <button id="frameMoveUp">◀</button>
+      <button id="frameMoveDown">▶</button>
+      <span class="sep"></span>
+      <label class="dur-label">Duração (ms)
+        <input type="number" id="frameDuration" min="20" max="10000" value="200">
+      </label>
+      <div class="grid4 dur-presets">
+        <button class="dur-btn" data-ms="100">100</button>
+        <button class="dur-btn" data-ms="200">200</button>
+        <button class="dur-btn" data-ms="500">500</button>
+        <button class="dur-btn" data-ms="1000">1000</button>
+      </div>
+    </div>
+    <div id="framesBarBody">
+      <div id="framesList"></div>
+    </div>
+  </section>
 
   <footer id="bottombar">
     Feito para projetos com display OLED SSD1306 (I²C 0x3C) em ESP32/Arduino · Código gerado localmente no navegador, nada é enviado a servidores.
