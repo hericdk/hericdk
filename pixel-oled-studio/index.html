@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PixelOLED Studio Web</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+
+  <header id="topbar">
+    <div class="brand">🟦 PixelOLED Studio <span>Web</span></div>
+    <div class="menu">
+      <button id="btnNew" title="Novo projeto">Novo</button>
+      <button id="btnSaveProject" title="Salvar projeto (.json)">Salvar</button>
+      <label class="filebtn" title="Abrir projeto (.json)">Abrir
+        <input type="file" id="fileOpenProject" accept="application/json,.json" hidden>
+      </label>
+      <span class="sep"></span>
+      <label class="filebtn" title="Importar imagem e converter para bitmap">Importar imagem
+        <input type="file" id="fileImportImage" accept="image/*" multiple hidden>
+      </label>
+      <button id="btnImportCArray" title="Colar um array C/C++ existente">Importar array C</button>
+      <span class="sep"></span>
+      <button id="btnExport" class="primary" title="Exportar código para ESP32/Arduino">Exportar código…</button>
+      <span class="sep"></span>
+      <button id="btnUndo" title="Desfazer (Ctrl+Z)">↶ Desfazer</button>
+      <button id="btnRedo" title="Refazer (Ctrl+Y)">↷ Refazer</button>
+    </div>
+  </header>
+
+  <div id="main">
+
+    <aside id="toolbar">
+      <div class="tool-group" id="toolButtons">
+        <button class="tool-btn active" data-tool="pencil" title="Lápis (P)">✏️<span>Lápis</span></button>
+        <button class="tool-btn" data-tool="eraser" title="Borracha (E)">🧹<span>Borracha</span></button>
+        <button class="tool-btn" data-tool="line" title="Linha (L)">📏<span>Linha</span></button>
+        <button class="tool-btn" data-tool="rect" title="Retângulo">▭<span>Retân.</span></button>
+        <button class="tool-btn" data-tool="rectFill" title="Retângulo preenchido">▬<span>Ret. cheio</span></button>
+        <button class="tool-btn" data-tool="circle" title="Círculo/Elipse">◯<span>Círculo</span></button>
+        <button class="tool-btn" data-tool="circleFill" title="Círculo preenchido">⬤<span>Círc. cheio</span></button>
+        <button class="tool-btn" data-tool="triangle" title="Triângulo">△<span>Triâng.</span></button>
+        <button class="tool-btn" data-tool="triangleFill" title="Triângulo preenchido">▲<span>Tri. cheio</span></button>
+        <button class="tool-btn" data-tool="bucket" title="Balde de tinta (preenchimento)">🪣<span>Balde</span></button>
+        <button class="tool-btn" data-tool="text" title="Texto">🔤<span>Texto</span></button>
+        <button class="tool-btn" data-tool="select" title="Selecionar/Mover (M)">⬚<span>Seleção</span></button>
+      </div>
+
+      <div class="panel-block">
+        <label>Espessura</label>
+        <input type="range" id="brushSize" min="1" max="8" value="1">
+        <span id="brushSizeVal">1px</span>
+      </div>
+
+      <div class="panel-block" id="colorToggleBlock">
+        <label>Cor</label>
+        <div class="swatches">
+          <button id="colorOn" class="swatch active" data-val="1" title="Acender pixel">Aceso</button>
+          <button id="colorOff" class="swatch" data-val="0" title="Apagar pixel">Apagado</button>
+        </div>
+      </div>
+
+      <div class="panel-block" id="selectionActions" hidden>
+        <label>Seleção</label>
+        <div class="grid2">
+          <button id="selCopy" title="Copiar (Ctrl+C)">Copiar</button>
+          <button id="selCut" title="Recortar (Ctrl+X)">Recortar</button>
+          <button id="selPaste" title="Colar (Ctrl+V)">Colar</button>
+          <button id="selDelete" title="Apagar (Del)">Apagar</button>
+          <button id="selRotate" title="Girar 90°">Girar 90°</button>
+          <button id="selFlipH" title="Espelhar horizontal">Espelhar H</button>
+          <button id="selFlipV" title="Espelhar vertical">Espelhar V</button>
+        </div>
+      </div>
+
+      <div class="panel-block">
+        <label class="checkline"><input type="checkbox" id="toggleGrid" checked> Grade</label>
+        <label class="checkline"><input type="checkbox" id="toggleOnion"> Onion skin</label>
+      </div>
+    </aside>
+
+    <section id="canvasArea">
+      <div id="canvasToolbar">
+        <button id="zoomOut" title="Diminuir zoom">−</button>
+        <input type="range" id="zoomSlider" min="2" max="20" value="6">
+        <button id="zoomIn" title="Aumentar zoom">+</button>
+        <button id="zoomFit" title="Ajustar à tela">Ajustar</button>
+        <span class="sep"></span>
+        <button id="playToggle" title="Reproduzir animação">▶ Reproduzir</button>
+        <span class="sep"></span>
+        <span id="statusCoords">x: – y: –</span>
+      </div>
+      <div id="canvasWrap">
+        <canvas id="pixelCanvas"></canvas>
+        <div id="textOverlay" hidden>
+          <input type="text" id="textInput" placeholder="Digite o texto e pressione Enter">
+          <div class="text-controls">
+            <label>Tam. <input type="number" id="textSize" min="5" max="40" value="8"></label>
+            <button id="textCommit">Aplicar</button>
+            <button id="textCancel">Cancelar</button>
+          </div>
+        </div>
+      </div>
+      <div id="statusbar">
+        <span id="statusSize">128×64px</span>
+        <span id="statusBytes">1024 bytes/quadro</span>
+        <span id="statusFrame">Quadro 1/1</span>
+      </div>
+    </section>
+
+    <aside id="rightPanel">
+      <div class="panel-section">
+        <h3>Tela</h3>
+        <div class="grid2">
+          <button class="preset-btn" data-w="128" data-h="64">128×64</button>
+          <button class="preset-btn" data-w="128" data-h="32">128×32</button>
+        </div>
+        <div class="custom-res">
+          <label>L <input type="number" id="customW" min="8" max="256" value="128"></label>
+          <label>A <input type="number" id="customH" min="8" max="256" value="64"></label>
+          <button id="applyCustomRes">Aplicar</button>
+        </div>
+        <p class="hint">Alterar a resolução redimensiona a área de desenho (o conteúdo atual pode ser cortado).</p>
+      </div>
+
+      <div class="panel-section" id="framesPanel">
+        <h3>Quadros (Animação)</h3>
+        <div id="framesList"></div>
+        <div class="grid2">
+          <button id="frameAdd">+ Novo</button>
+          <button id="frameDup">Duplicar</button>
+          <button id="frameDel">Excluir</button>
+        </div>
+        <div class="grid2">
+          <button id="frameMoveUp">◀ Mover</button>
+          <button id="frameMoveDown">Mover ▶</button>
+        </div>
+        <div class="panel-block">
+          <label>Duração do quadro atual (ms)</label>
+          <div class="grid4">
+            <button class="dur-btn" data-ms="100">100</button>
+            <button class="dur-btn" data-ms="200">200</button>
+            <button class="dur-btn" data-ms="500">500</button>
+            <button class="dur-btn" data-ms="1000">1000</button>
+          </div>
+          <input type="number" id="frameDuration" min="20" max="10000" value="200">
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <footer id="bottombar">
+    Feito para projetos com display OLED SSD1306 (I²C 0x3C) em ESP32/Arduino · Código gerado localmente no navegador, nada é enviado a servidores.
+  </footer>
+</div>
+
+<!-- Modal: Export -->
+<div class="modal-backdrop" id="exportModal" hidden>
+  <div class="modal">
+    <h2>Exportar código</h2>
+    <div class="modal-body">
+      <div class="form-row">
+        <label>Formato de saída</label>
+        <select id="exportFormat">
+          <option value="ino">Sketch Arduino/ESP32 completo (.ino)</option>
+          <option value="header">Cabeçalho C (.h) — apenas os arrays de bitmap</option>
+          <option value="xbm">XBM (.xbm) — quadro atual</option>
+          <option value="png">PNG — imagem (quadro atual ou tira de quadros)</option>
+        </select>
+      </div>
+      <div class="form-row">
+        <label>Nome da variável / sketch</label>
+        <input type="text" id="exportName" value="pixelart">
+      </div>
+      <div class="form-row" id="rowFormatBits">
+        <label>Empacotamento de bits (arrays)</label>
+        <select id="exportBitFormat">
+          <option value="horizontal">Horizontal — Adafruit_GFX drawBitmap (padrão)</option>
+          <option value="vertical">Vertical — páginas nativas SSD1306 (buffer direto/U8g2)</option>
+        </select>
+      </div>
+      <div class="form-row" id="rowAllFrames">
+        <label class="checkline"><input type="checkbox" id="exportAllFrames" checked> Incluir todos os quadros (animação)</label>
+      </div>
+      <div class="form-row" id="rowI2c">
+        <label>I²C do display</label>
+        <div class="grid3">
+          <label>Endereço <input type="text" id="i2cAddr" value="0x3C"></label>
+          <label>SDA <input type="number" id="pinSda" value="21"></label>
+          <label>SCL <input type="number" id="pinScl" value="22"></label>
+        </div>
+      </div>
+      <div class="form-row" id="rowPngScale">
+        <label>Escala PNG</label>
+        <input type="number" id="pngScale" min="1" max="16" value="6">
+      </div>
+      <div class="form-row">
+        <textarea id="exportOutput" readonly spellcheck="false" placeholder="O código gerado aparecerá aqui…"></textarea>
+      </div>
+    </div>
+    <div class="modal-actions">
+      <button id="exportGenerate" class="primary">Gerar</button>
+      <button id="exportCopy">Copiar</button>
+      <button id="exportDownload">Baixar arquivo</button>
+      <button id="exportClose">Fechar</button>
+    </div>
+  </div>
+</div>
+
+<!-- Modal: Import Image -->
+<div class="modal-backdrop" id="imageModal" hidden>
+  <div class="modal">
+    <h2>Converter imagem em bitmap</h2>
+    <div class="modal-body two-col">
+      <div>
+        <canvas id="imgPreviewSrc"></canvas>
+        <p class="hint" id="imgQueueInfo"></p>
+      </div>
+      <div>
+        <canvas id="imgPreviewOut"></canvas>
+        <div class="form-row">
+          <label>Ajuste</label>
+          <select id="imgFitMode">
+            <option value="contain">Conter (mantém proporção)</option>
+            <option value="cover">Cobrir (corta excesso)</option>
+            <option value="stretch">Esticar (ignora proporção)</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <label class="checkline"><input type="checkbox" id="imgDither" checked> Dithering (Floyd–Steinberg)</label>
+          <label class="checkline"><input type="checkbox" id="imgInvert"> Inverter</label>
+        </div>
+        <div class="form-row">
+          <label>Limiar (threshold): <span id="imgThresholdVal">128</span></label>
+          <input type="range" id="imgThreshold" min="1" max="254" value="128">
+        </div>
+      </div>
+    </div>
+    <div class="modal-actions">
+      <button id="imgApplyCurrent" class="primary">Aplicar no quadro atual</button>
+      <button id="imgApplyNewFrame">Adicionar como novo quadro</button>
+      <button id="imgSkip">Pular</button>
+      <button id="imgCancel">Fechar</button>
+    </div>
+  </div>
+</div>
+
+<!-- Modal: Import C Array -->
+<div class="modal-backdrop" id="carrayModal" hidden>
+  <div class="modal">
+    <h2>Importar array C existente</h2>
+    <div class="modal-body">
+      <div class="form-row">
+        <label>Cole o código (array de bytes em hexadecimal, ex.: 0x00, 0xFF, …)</label>
+        <textarea id="carrayInput" spellcheck="false" placeholder="const uint8_t bitmap[] PROGMEM = { 0x00, 0x00, ... };"></textarea>
+      </div>
+      <div class="form-row">
+        <div class="grid3">
+          <label>Largura <input type="number" id="carrayW" value="128"></label>
+          <label>Altura <input type="number" id="carrayH" value="64"></label>
+          <label>Quadros <input type="number" id="carrayFrames" value="1" min="1"></label>
+        </div>
+      </div>
+      <div class="form-row">
+        <label>Formato de bits</label>
+        <select id="carrayFormat">
+          <option value="horizontal">Horizontal — Adafruit_GFX (padrão)</option>
+          <option value="vertical">Vertical — páginas nativas SSD1306</option>
+        </select>
+      </div>
+      <p class="hint" id="carrayInfo"></p>
+    </div>
+    <div class="modal-actions">
+      <button id="carrayApply" class="primary">Importar como novos quadros</button>
+      <button id="carrayClose">Fechar</button>
+    </div>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>
