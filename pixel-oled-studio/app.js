@@ -28,8 +28,11 @@
     drawValue: 1,
     selection: null,       // { type:'group', groupId } | { type:'element', elementId }
     elementClipboard: null,
-    playing: false,
-    playTimer: null,
+    hover: null,            // { x, y } em coordenadas de pixel — usado para prévia antes de clicar
+    previewVisible: false,
+    previewPlaying: false,
+    previewFrame: 0,
+    previewTimer: null,
   };
 
   const history = { stack: [], index: -1, limit: 60 };
@@ -92,10 +95,6 @@
   // ---------------------------------------------------------------------
   // Raster (pixels soltos): utilidades pixel a pixel
   // ---------------------------------------------------------------------
-  function getPixel(pixels, x, y) {
-    if (x < 0 || y < 0 || x >= state.width || y >= state.height) return 0;
-    return pixels[y * state.width + x];
-  }
   function setPixel(pixels, x, y, v) {
     if (x < 0 || y < 0 || x >= state.width || y >= state.height) return;
     pixels[y * state.width + x] = v ? 1 : 0;
@@ -122,6 +121,40 @@
   function strokeLine(pixels, x0, y0, x1, y1, size, v) {
     bresenhamLine(x0, y0, x1, y1, (x, y) => stampBrush(pixels, x, y, size, v));
   }
+  // Lápis e borracha criam elementos vetoriais "à mão livre" (mesmo modelo dos
+  // outros elementos: entram no grupo ativo, ficam movíveis/giráveis/redimensionáveis).
+  function updateFreehandElementFromScratch(el, scratch) {
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (let y = 0; y < state.height; y++) {
+      for (let x = 0; x < state.width; x++) {
+        if (scratch[y * state.width + x]) {
+          if (x < minX) minX = x; if (x > maxX) maxX = x;
+          if (y < minY) minY = y; if (y > maxY) maxY = y;
+        }
+      }
+    }
+    if (minX === Infinity) { el.x = 0; el.y = 0; el.w = 1; el.h = 1; el.mask = new Uint8Array(1); return; }
+    const w = maxX - minX + 1, h = maxY - minY + 1;
+    const mask = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) mask[y * w + x] = scratch[(minY + y) * state.width + (minX + x)];
+    }
+    el.x = minX; el.y = minY; el.w = w; el.h = h; el.mask = mask;
+  }
+  function startFreehandStroke(p, val) {
+    const frame = currentFrame();
+    ensureActiveGroup(frame);
+    const scratch = new Uint8Array(state.width * state.height);
+    stampBrush(scratch, p.ix, p.iy, state.brushSize, 1);
+    const el = {
+      id: genId(), type: "freehand", x: 0, y: 0, w: 1, h: 1, rotation: 0,
+      mask: null, value: val, strokeWidth: state.brushSize, groupId: frame.activeGroupId,
+    };
+    frame.elements.push(el);
+    updateFreehandElementFromScratch(el, scratch);
+    drag = { mode: "paintElement", elId: el.id, last: { x: p.ix, y: p.iy }, scratch };
+  }
+
   function bucketFill(px, py, value) {
     const frame = currentFrame();
     const flat = flattenFrame(frame);
@@ -200,11 +233,12 @@
     });
     return out;
   }
-  function hitTestHandle(el, px, py) {
+  function hitTestHandle(el, px, py, onlyRotate) {
     if (!el) return null;
     const handles = getHandlePositionsWorld(el);
     const tol = 6.5 / state.zoom;
     for (const name in handles) {
+      if (onlyRotate && name !== "rotate") continue;
       if (Math.hypot(px - handles[name].x, py - handles[name].y) <= tol) return name;
     }
     return null;
@@ -367,8 +401,28 @@
         ctx.fillText(el.text, -hw, -hh);
         break;
       }
+      case "freehand": {
+        if (el.mask && el.w > 0 && el.h > 0) {
+          ctx.imageSmoothingEnabled = false;
+          ctx.drawImage(buildMaskCanvas(el), -hw, -hh, el.w, el.h);
+        }
+        break;
+      }
     }
     ctx.restore();
+  }
+  function buildMaskCanvas(el) {
+    const c = document.createElement("canvas");
+    c.width = el.w; c.height = el.h;
+    const cctx = c.getContext("2d");
+    const img = cctx.createImageData(el.w, el.h);
+    for (let i = 0; i < el.mask.length; i++) {
+      const o = i * 4;
+      img.data[o] = 255; img.data[o + 1] = 255; img.data[o + 2] = 255;
+      img.data[o + 3] = el.mask[i] ? 255 : 0;
+    }
+    cctx.putImageData(img, 0, 0);
+    return c;
   }
   function flattenFrame(frame) {
     const off = document.createElement("canvas");
@@ -418,6 +472,37 @@
 
     if (state.showGrid && state.zoom >= 4) drawGrid(ctx);
     drawSelectionOverlay(ctx);
+    drawHoverPreview(ctx);
+    if (state.previewVisible && !state.previewPlaying) renderMiniPreview();
+  }
+
+  function drawHoverPreview(ctx) {
+    if (drag || !state.hover) return;
+    const frame = currentFrame();
+    if (state.tool === "pencil" || state.tool === "eraser") {
+      const size = state.brushSize;
+      const half = Math.floor((size - 1) / 2);
+      const gx = Math.round(state.hover.x) - half, gy = Math.round(state.hover.y) - half;
+      ctx.save();
+      ctx.strokeStyle = state.tool === "eraser" ? "#ff6b6b" : "#4fd1ff";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(gx * state.zoom + 0.5, gy * state.zoom + 0.5, size * state.zoom - 1, size * state.zoom - 1);
+      ctx.restore();
+    } else if (state.tool === "select" || state.tool === "cursor") {
+      const hitEl = hitTestTopElement(frame, state.hover.x, state.hover.y);
+      const already = state.selection && state.selection.type === "element" && hitEl && state.selection.elementId === hitEl.id;
+      if (hitEl && !already) {
+        const corners = elementCorners(hitEl);
+        ctx.save();
+        ctx.strokeStyle = "rgba(255,255,255,0.55)";
+        ctx.lineWidth = 1;
+        ctx.setLineDash([2, 2]);
+        ctx.beginPath();
+        corners.forEach((c, i) => { const X = c.x * state.zoom, Y = c.y * state.zoom; if (i === 0) ctx.moveTo(X, Y); else ctx.lineTo(X, Y); });
+        ctx.closePath(); ctx.stroke();
+        ctx.restore();
+      }
+    }
   }
 
   function drawGrid(ctx) {
@@ -459,7 +544,8 @@
       ctx.closePath(); ctx.stroke();
       ctx.setLineDash([]);
       const handles = getHandlePositionsWorld(el);
-      Object.keys(handles).forEach((name) => {
+      const visibleHandles = state.tool === "cursor" ? ["rotate"] : Object.keys(handles);
+      visibleHandles.forEach((name) => {
         const sx = handles[name].x * state.zoom, sy = handles[name].y * state.zoom;
         ctx.beginPath();
         if (name === "rotate") {
@@ -510,14 +596,17 @@
     const tool = state.tool;
     const frame = currentFrame();
 
-    if (tool === "text") { openTextCreator(p.ix, p.iy, evt.clientX, evt.clientY); return; }
+    if (tool === "text") {
+      const hitEl = hitTestTopElement(frame, p.x, p.y);
+      if (hitEl && hitEl.type === "text") openTextEditor(hitEl);
+      else openTextCreator(p.ix, p.iy, evt.clientX, evt.clientY);
+      return;
+    }
 
-    if (tool === "select") { handleSelectPointerDown(p, evt); return; }
+    if (tool === "select" || tool === "cursor") { handleSelectPointerDown(p, evt, tool === "cursor"); return; }
 
     if (tool === "pencil" || tool === "eraser") {
-      const val = tool === "eraser" ? 0 : state.drawValue;
-      stampBrush(frame.pixels, p.ix, p.iy, state.brushSize, val);
-      drag = { mode: "paint", last: { x: p.ix, y: p.iy }, val };
+      startFreehandStroke(p, tool === "eraser" ? 0 : state.drawValue);
     } else if (tool === "bucket") {
       bucketFill(p.ix, p.iy, state.drawValue);
       drag = null;
@@ -541,13 +630,21 @@
   function onPointerMove(evt) {
     const p = canvasToPixel(evt);
     $("#statusCoords").textContent = `x: ${Math.max(0, Math.floor(p.x))} y: ${Math.max(0, Math.floor(p.y))}`;
-    if (!drag) return;
+    state.hover = { x: p.x, y: p.y };
+    if (!drag) {
+      if (["pencil", "eraser", "select", "cursor"].includes(state.tool)) render();
+      return;
+    }
     const frame = currentFrame();
 
-    if (drag.mode === "paint") {
-      strokeLine(frame.pixels, drag.last.x, drag.last.y, p.ix, p.iy, state.brushSize, drag.val);
-      drag.last = { x: p.ix, y: p.iy };
-      render();
+    if (drag.mode === "paintElement") {
+      const el = getElementById(frame, drag.elId);
+      if (el) {
+        strokeLine(drag.scratch, drag.last.x, drag.last.y, p.ix, p.iy, state.brushSize, 1);
+        drag.last = { x: p.ix, y: p.iy };
+        updateFreehandElementFromScratch(el, drag.scratch);
+        render();
+      }
     } else if (drag.mode === "createElement") {
       const el = getElementById(frame, drag.elId);
       if (!el) return;
@@ -603,6 +700,11 @@
         else { if (el.w < 3) el.w = 12; if (el.h < 3) el.h = 12; }
       }
       setTool("select");
+    } else if (drag.mode === "paintElement") {
+      const el = getElementById(frame, drag.elId);
+      if (el && (!el.mask || !el.mask.some((v) => v))) {
+        frame.elements = frame.elements.filter((e) => e.id !== el.id);
+      }
     }
     pushHistory();
     drag = null;
@@ -676,18 +778,23 @@
     drag = { mode: "moveElement", elementId, pointerStart: { x, y }, origX: el.x, origY: el.y };
   }
 
-  function handleSelectPointerDown(p, evt) {
+  function handleSelectPointerDown(p, evt, isCursor) {
     const frame = currentFrame();
     if (state.selection && state.selection.type === "element") {
       const el = getElementById(frame, state.selection.elementId);
-      const handle = el && hitTestHandle(el, p.x, p.y);
+      const handle = el && hitTestHandle(el, p.x, p.y, isCursor);
       if (handle) { beginHandleDrag(el, handle); render(); return; }
     }
     const hitEl = hitTestTopElement(frame, p.x, p.y);
     if (hitEl) {
-      const mode = selectTargetFor(hitEl);
-      if (mode === "moveGroup") beginMoveGroup(state.selection.groupId, p.x, p.y);
-      else beginMoveElement(state.selection.elementId, p.x, p.y);
+      if (isCursor) {
+        state.selection = { type: "element", elementId: hitEl.id };
+        beginMoveElement(hitEl.id, p.x, p.y);
+      } else {
+        const mode = selectTargetFor(hitEl);
+        if (mode === "moveGroup") beginMoveGroup(state.selection.groupId, p.x, p.y);
+        else beginMoveElement(state.selection.elementId, p.x, p.y);
+      }
     } else {
       state.selection = null;
       drag = null;
@@ -699,7 +806,7 @@
   }
 
   function onCanvasDoubleClick(evt) {
-    if (state.tool !== "select") return;
+    if (state.tool !== "select" && state.tool !== "cursor") return;
     const p = canvasToPixel(evt);
     const frame = currentFrame();
     const hitEl = hitTestTopElement(frame, p.x, p.y);
@@ -884,25 +991,87 @@
     pushHistory();
   }
   function setCurrentFrameDuration(ms) {
-    state.durations[state.currentFrame] = Math.max(20, ms | 0);
+    state.durations[state.currentFrame] = Math.max(10, ms | 0);
     renderFramesList();
+    pushHistory();
+  }
+  function setAllFrameDurations(ms) {
+    const v = Math.max(10, ms | 0);
+    state.durations = state.durations.map(() => v);
+    renderFramesList();
+    pushHistory();
   }
 
-  function togglePlay() {
-    state.playing = !state.playing;
-    $("#playToggle").textContent = state.playing ? "⏸ Pausar" : "▶ Reproduzir";
-    if (state.playing) playNextFrame();
-    else if (state.playTimer) { clearTimeout(state.playTimer); state.playTimer = null; }
+  // ---------------------------------------------------------------------
+  // Telinha de preview flutuante — independente da edição: quando parada,
+  // espelha ao vivo o quadro que está sendo editado; quando em "play", roda
+  // a animação sozinha (sem mudar o quadro em edição), sem grade nem ghost.
+  // ---------------------------------------------------------------------
+  function toggleMiniPreview(forceVisible) {
+    state.previewVisible = forceVisible !== undefined ? forceVisible : !state.previewVisible;
+    $("#miniPreview").hidden = !state.previewVisible;
+    if (state.previewVisible) renderMiniPreview();
   }
-  function playNextFrame() {
-    if (!state.playing) return;
-    const next = (state.currentFrame + 1) % state.frames.length;
-    const ms = state.durations[state.currentFrame] || 200;
-    state.playTimer = setTimeout(() => {
-      state.currentFrame = next;
-      renderFramesList(); render(); updateStatusBar();
-      playNextFrame();
+  function togglePreviewPlay() {
+    state.previewPlaying = !state.previewPlaying;
+    const btn = $("#previewPlayToggle");
+    btn.textContent = state.previewPlaying ? "⏸ Parar" : "▶ Reproduzir";
+    btn.classList.toggle("playing", state.previewPlaying);
+    if (state.previewPlaying) {
+      if (!state.previewVisible) toggleMiniPreview(true);
+      state.previewFrame = state.currentFrame;
+      playPreviewNext();
+    } else if (state.previewTimer) {
+      clearTimeout(state.previewTimer); state.previewTimer = null;
+      renderMiniPreview();
+    }
+  }
+  function playPreviewNext() {
+    if (!state.previewPlaying) return;
+    const ms = state.durations[state.previewFrame] || 200;
+    renderMiniPreview();
+    state.previewTimer = setTimeout(() => {
+      state.previewFrame = (state.previewFrame + 1) % state.frames.length;
+      playPreviewNext();
     }, ms);
+  }
+  function renderMiniPreview() {
+    if (!state.previewVisible) return;
+    const frame = state.previewPlaying ? state.frames[state.previewFrame] : currentFrame();
+    if (!frame) return;
+    const flat = flattenFrame(frame);
+    const pz = Math.max(2, Math.floor(220 / state.width));
+    const c = $("#miniPreviewCanvas");
+    c.width = state.width * pz; c.height = state.height * pz;
+    const off = document.createElement("canvas");
+    off.width = state.width; off.height = state.height;
+    const octx = off.getContext("2d");
+    const img = octx.createImageData(state.width, state.height);
+    for (let i = 0; i < flat.length; i++) {
+      const o = i * 4, on = flat[i];
+      img.data[o] = on ? 234 : 5; img.data[o + 1] = on ? 247 : 7; img.data[o + 2] = on ? 255 : 10; img.data[o + 3] = 255;
+    }
+    octx.putImageData(img, 0, 0);
+    const ctx = c.getContext("2d");
+    ctx.imageSmoothingEnabled = false;
+    ctx.clearRect(0, 0, c.width, c.height);
+    ctx.drawImage(off, 0, 0, c.width, c.height);
+  }
+  function initMiniPreviewDrag() {
+    const panel = $("#miniPreview"), header = $("#miniPreviewHeader");
+    let dragState = null;
+    header.addEventListener("pointerdown", (e) => {
+      const rect = panel.getBoundingClientRect();
+      dragState = { dx: e.clientX - rect.left, dy: e.clientY - rect.top };
+      header.setPointerCapture(e.pointerId);
+    });
+    header.addEventListener("pointermove", (e) => {
+      if (!dragState) return;
+      const left = Math.min(Math.max(4, e.clientX - dragState.dx), window.innerWidth - panel.offsetWidth - 4);
+      const top = Math.min(Math.max(4, e.clientY - dragState.dy), window.innerHeight - panel.offsetHeight - 4);
+      panel.style.left = left + "px"; panel.style.top = top + "px"; panel.style.right = "auto";
+    });
+    header.addEventListener("pointerup", () => { dragState = null; });
   }
 
   // ---------------------------------------------------------------------
@@ -1407,7 +1576,7 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
   function setTool(tool) {
     state.tool = tool;
     syncToolButtonUI();
-    if (tool !== "select") state.selection = null;
+    if (tool !== "select" && tool !== "cursor") state.selection = null;
     syncStyleControlsFromSelection();
     render();
     updateStatusBar();
@@ -1469,12 +1638,12 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
     c.addEventListener("pointermove", onPointerMove);
     c.addEventListener("pointerup", onPointerUp);
     c.addEventListener("dblclick", onCanvasDoubleClick);
+    c.addEventListener("pointerleave", () => { state.hover = null; render(); });
     c.addEventListener("contextmenu", (e) => e.preventDefault());
     c.addEventListener("mousedown", (e) => {
       if (e.button === 2 && (state.tool === "pencil" || state.tool === "eraser")) {
         const p = canvasToPixel(e);
-        stampBrush(currentFrame().pixels, p.ix, p.iy, state.brushSize, 0);
-        drag = { mode: "paint", last: { x: p.ix, y: p.iy }, val: 0 };
+        startFreehandStroke(p, 0);
         render();
       }
     });
@@ -1489,7 +1658,10 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
       state.zoom = z; $("#zoomSlider").value = z; resizeCanvases(); render();
     });
 
-    $("#playToggle").addEventListener("click", togglePlay);
+    $("#miniPreviewToggle").addEventListener("click", () => toggleMiniPreview());
+    $("#miniPreviewClose").addEventListener("click", () => toggleMiniPreview(false));
+    $("#previewPlayToggle").addEventListener("click", togglePreviewPlay);
+    initMiniPreviewDrag();
 
     $("#btnUndo").addEventListener("click", undo);
     $("#btnRedo").addEventListener("click", redo);
@@ -1520,6 +1692,7 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
       $("#frameDuration").value = btn.dataset.ms;
       setCurrentFrameDuration(parseInt(btn.dataset.ms, 10));
     }));
+    $("#frameDurationAll").addEventListener("click", () => setAllFrameDurations(parseInt($("#frameDuration").value, 10)));
     $("#framesToggle").addEventListener("click", () => {
       const bar = $("#framesBar");
       bar.classList.toggle("collapsed");
@@ -1590,6 +1763,7 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
       else if (e.key === "e") setTool("eraser");
       else if (e.key === "l") setTool("line");
       else if (e.key === "m") setTool("select");
+      else if (e.key === "c") setTool("cursor");
     });
 
     updateExportModalVisibility();

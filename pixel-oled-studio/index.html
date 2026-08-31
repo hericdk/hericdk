@@ -42,7 +42,8 @@
         <button class="tool-btn" data-tool="circle" title="Círculo/Elipse">◯<span>Círculo</span></button>
         <button class="tool-btn" data-tool="triangle" title="Triângulo">△<span>Triâng.</span></button>
         <button class="tool-btn" data-tool="text" title="Texto">🔤<span>Texto</span></button>
-        <button class="tool-btn" data-tool="select" title="Selecionar/Mover/Editar (M)">⬚<span>Seleção</span></button>
+        <button class="tool-btn" data-tool="cursor" title="Cursor: clicar, girar e mover (C)">➤<span>Cursor</span></button>
+        <button class="tool-btn" data-tool="select" title="Seleção: mover grupo, redimensionar, raio de borda (M)">⬚<span>Seleção</span></button>
       </div>
 
       <div class="panel-block">
@@ -80,7 +81,7 @@
 
       <div class="panel-block">
         <label class="checkline"><input type="checkbox" id="toggleGrid" checked> Grade</label>
-        <label class="checkline"><input type="checkbox" id="toggleOnion" checked> Onion skin</label>
+        <label class="checkline"><input type="checkbox" id="toggleOnion" checked> Ghost</label>
       </div>
     </aside>
 
@@ -91,7 +92,7 @@
         <button id="zoomIn" title="Aumentar zoom">+</button>
         <button id="zoomFit" title="Ajustar à tela">Ajustar</button>
         <span class="sep"></span>
-        <button id="playToggle" title="Reproduzir animação">▶ Reproduzir</button>
+        <button id="miniPreviewToggle" title="Mostrar/ocultar telinha de preview flutuante">🖥 Preview</button>
         <span class="sep"></span>
         <span id="statusCoords">x: – y: –</span>
       </div>
@@ -103,6 +104,15 @@
             <label>Tam. <input type="number" id="textSize" min="5" max="40" value="8"></label>
             <button id="textCommit">Aplicar</button>
             <button id="textCancel">Cancelar</button>
+          </div>
+        </div>
+        <div id="miniPreview" hidden>
+          <div id="miniPreviewHeader">
+            <span>Preview</span>
+            <button id="miniPreviewClose" title="Fechar preview">✕</button>
+          </div>
+          <div id="miniPreviewScreen">
+            <canvas id="miniPreviewCanvas"></canvas>
           </div>
         </div>
       </div>
@@ -152,14 +162,19 @@
       <button id="frameMoveDown">▶</button>
       <span class="sep"></span>
       <label class="dur-label">Duração (ms)
-        <input type="number" id="frameDuration" min="20" max="10000" value="200">
+        <input type="number" id="frameDuration" min="10" max="10000" value="200">
       </label>
-      <div class="grid4 dur-presets">
+      <button id="frameDurationAll" title="Aplicar essa duração a todos os quadros">Aplicar a todos</button>
+      <div class="grid6 dur-presets">
+        <button class="dur-btn" data-ms="33" title="~30 fps">33</button>
+        <button class="dur-btn" data-ms="50">50</button>
         <button class="dur-btn" data-ms="100">100</button>
         <button class="dur-btn" data-ms="200">200</button>
         <button class="dur-btn" data-ms="500">500</button>
         <button class="dur-btn" data-ms="1000">1000</button>
       </div>
+      <span class="sep"></span>
+      <button id="previewPlayToggle" class="preview-play-btn" title="Reproduzir/parar a animação na telinha de preview">▶ Reproduzir</button>
     </div>
     <div id="framesBarBody">
       <div id="framesList"></div>
