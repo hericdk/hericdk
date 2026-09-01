@@ -2,7 +2,7 @@
 <html lang="pt-BR">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>PixelOLED Studio Web</title>
 <link rel="stylesheet" href="style.css">
 </head>
@@ -17,12 +17,9 @@
       <label class="filebtn" title="Abrir projeto (.json)">Abrir
         <input type="file" id="fileOpenProject" accept="application/json,.json" hidden>
       </label>
-      <span class="sep"></span>
-      <label class="filebtn" title="Importar imagem e converter para bitmap">Importar imagem
-        <input type="file" id="fileImportImage" accept="image/*" multiple hidden>
-      </label>
       <button id="btnImportCArray" title="Colar um array C/C++ existente">Importar array C</button>
       <span class="sep"></span>
+      <button id="btnScreenSize" title="Tamanho da tela (display)">📐 Tela</button>
       <button id="btnExport" class="primary" title="Exportar código para ESP32/Arduino">Exportar código…</button>
       <span class="sep"></span>
       <button id="btnUndo" title="Desfazer (Ctrl+Z)">↶ Desfazer</button>
@@ -42,8 +39,11 @@
         <button class="tool-btn" data-tool="circle" title="Círculo/Elipse">◯<span>Círculo</span></button>
         <button class="tool-btn" data-tool="triangle" title="Triângulo">△<span>Triâng.</span></button>
         <button class="tool-btn" data-tool="text" title="Texto">🔤<span>Texto</span></button>
+        <label class="tool-btn filebtn" title="Importar imagem ou GIF e converter para bitmap" for="fileImportImage">🖼️<span>Imagem</span>
+          <input type="file" id="fileImportImage" accept="image/*" multiple hidden>
+        </label>
         <button class="tool-btn" data-tool="cursor" title="Cursor: clicar, girar e mover (C)">➤<span>Cursor</span></button>
-        <button class="tool-btn" data-tool="select" title="Seleção: mover grupo, redimensionar, raio de borda (M)">⬚<span>Seleção</span></button>
+        <button class="tool-btn" data-tool="select" title="Transformar: mover layer, redimensionar, raio de borda (M)">⤢<span>Transformar</span></button>
       </div>
 
       <div class="panel-block">
@@ -62,14 +62,6 @@
         <span id="cornerRadiusVal">0px</span>
       </div>
 
-      <div class="panel-block" id="colorToggleBlock">
-        <label>Cor</label>
-        <div class="swatches">
-          <button id="colorOn" class="swatch active" data-val="1" title="Acender pixel">Aceso</button>
-          <button id="colorOff" class="swatch" data-val="0" title="Apagar pixel">Apagado</button>
-        </div>
-      </div>
-
       <div class="panel-block" id="elementActions" hidden>
         <label>Elemento selecionado</label>
         <div class="grid2">
@@ -77,6 +69,7 @@
           <button id="elDelete" title="Excluir (Del)">Excluir</button>
         </div>
         <button id="elEditText" hidden>Editar texto</button>
+        <button id="elEditImage" hidden>Editar imagem/dither</button>
       </div>
 
       <div class="panel-block">
@@ -106,15 +99,6 @@
             <button id="textCancel">Cancelar</button>
           </div>
         </div>
-        <div id="miniPreview" hidden>
-          <div id="miniPreviewHeader">
-            <span>Preview</span>
-            <button id="miniPreviewClose" title="Fechar preview">✕</button>
-          </div>
-          <div id="miniPreviewScreen">
-            <canvas id="miniPreviewCanvas"></canvas>
-          </div>
-        </div>
       </div>
       <div id="statusbar">
         <span id="statusSize">128×64px</span>
@@ -123,31 +107,25 @@
         <span id="statusSelection"></span>
       </div>
     </section>
+  </div>
 
-    <aside id="rightPanel">
-      <div class="panel-section">
-        <h3>Tela</h3>
-        <div class="grid2">
-          <button class="preset-btn" data-w="128" data-h="64">128×64</button>
-          <button class="preset-btn" data-w="128" data-h="32">128×32</button>
-        </div>
-        <div class="custom-res">
-          <label>L <input type="number" id="customW" min="8" max="256" value="128"></label>
-          <label>A <input type="number" id="customH" min="8" max="256" value="64"></label>
-          <button id="applyCustomRes">Aplicar</button>
-        </div>
-        <p class="hint">Alterar a resolução redimensiona a área de desenho (o conteúdo atual pode ser cortado).</p>
-      </div>
+  <!-- Painéis flutuantes -->
+  <div id="miniPreview" class="floating-panel" hidden>
+    <div id="miniPreviewHeader" class="floating-panel-header">Preview</div>
+    <div id="miniPreviewScreen">
+      <canvas id="miniPreviewCanvas"></canvas>
+    </div>
+  </div>
 
-      <div class="panel-section" id="groupsPanel">
-        <h3>Grupos</h3>
-        <p class="hint">Toda caixa/linha/forma criada entra no grupo ativo. Crie um grupo novo para começar a agrupar outras formas separadamente.</p>
-        <div id="activeGroupLabel" class="active-group-label">Grupo ativo: —</div>
-        <button id="groupNew" class="wide-btn">+ Novo grupo</button>
-        <div id="groupsList"></div>
-        <p class="hint">Clique numa forma no canvas para selecionar o grupo inteiro (arraste para mover tudo junto). Dê um duplo clique para editar só aquele elemento (mover, girar, redimensionar, raio de borda).</p>
-      </div>
-    </aside>
+  <div id="layersPanel" class="floating-panel">
+    <div id="layersPanelHeader" class="floating-panel-header">
+      <button class="panel-toggle" id="layersToggle" title="Minimizar/expandir">▾</button>
+      <span>Layers</span>
+    </div>
+    <div id="layersPanelBody">
+      <button id="groupNew" class="wide-btn">+ Nova layer</button>
+      <div id="groupsList"></div>
+    </div>
   </div>
 
   <section id="framesBar">
@@ -165,9 +143,10 @@
         <input type="number" id="frameDuration" min="10" max="10000" value="200">
       </label>
       <button id="frameDurationAll" title="Aplicar essa duração a todos os quadros">Aplicar a todos</button>
-      <div class="grid6 dur-presets">
+      <div class="grid7 dur-presets">
         <button class="dur-btn" data-ms="33" title="~30 fps">33</button>
         <button class="dur-btn" data-ms="50">50</button>
+        <button class="dur-btn" data-ms="75">75</button>
         <button class="dur-btn" data-ms="100">100</button>
         <button class="dur-btn" data-ms="200">200</button>
         <button class="dur-btn" data-ms="500">500</button>
@@ -186,7 +165,29 @@
   </footer>
 </div>
 
-<!-- Modal: Export -->
+<!-- Modal: Tamanho da tela -->
+<div class="modal-backdrop" id="resolutionModal" hidden>
+  <div class="modal modal-sm">
+    <h2>Tamanho da tela</h2>
+    <div class="modal-body">
+      <p class="hint">Defina isso uma vez no início do projeto — mudar depois redimensiona a área de desenho (o conteúdo atual pode ser cortado).</p>
+      <div class="grid2">
+        <button class="preset-btn" data-w="128" data-h="64">128×64</button>
+        <button class="preset-btn" data-w="128" data-h="32">128×32</button>
+      </div>
+      <div class="custom-res">
+        <label>L <input type="number" id="customW" min="8" max="256" value="128"></label>
+        <label>A <input type="number" id="customH" min="8" max="256" value="64"></label>
+        <button id="applyCustomRes">Aplicar</button>
+      </div>
+    </div>
+    <div class="modal-actions">
+      <button id="resolutionClose">Fechar</button>
+    </div>
+  </div>
+</div>
+
+<!-- Modal: Exportar -->
 <div class="modal-backdrop" id="exportModal" hidden>
   <div class="modal">
     <h2>Exportar código</h2>
@@ -239,7 +240,7 @@
   </div>
 </div>
 
-<!-- Modal: Import Image -->
+<!-- Modal: Importar imagem / GIF -->
 <div class="modal-backdrop" id="imageModal" hidden>
   <div class="modal">
     <h2>Converter imagem em bitmap</h2>
@@ -247,6 +248,7 @@
       <div>
         <canvas id="imgPreviewSrc"></canvas>
         <p class="hint" id="imgQueueInfo"></p>
+        <p class="hint" id="imgGifInfo" hidden></p>
       </div>
       <div>
         <canvas id="imgPreviewOut"></canvas>
@@ -259,25 +261,41 @@
           </select>
         </div>
         <div class="form-row">
-          <label class="checkline"><input type="checkbox" id="imgDither" checked> Dithering (Floyd–Steinberg)</label>
+          <label>Estilo de dither</label>
+          <select id="imgDitherStyle">
+            <option value="floyd">Floyd–Steinberg (difusão de erro)</option>
+            <option value="ordered">Ordenado (Bayer 4×4)</option>
+            <option value="threshold">Limiar simples (sem dither)</option>
+          </select>
+        </div>
+        <div class="form-row">
           <label class="checkline"><input type="checkbox" id="imgInvert"> Inverter</label>
         </div>
         <div class="form-row">
-          <label>Limiar (threshold): <span id="imgThresholdVal">128</span></label>
+          <label>Limiar: <span id="imgThresholdVal">128</span></label>
           <input type="range" id="imgThreshold" min="1" max="254" value="128">
+        </div>
+        <div class="form-row">
+          <label>Brilho: <span id="imgBrightnessVal">0</span></label>
+          <input type="range" id="imgBrightness" min="-100" max="100" value="0">
+        </div>
+        <div class="form-row">
+          <label>Contraste: <span id="imgContrastVal">0</span></label>
+          <input type="range" id="imgContrast" min="-100" max="100" value="0">
         </div>
       </div>
     </div>
     <div class="modal-actions">
-      <button id="imgApplyCurrent" class="primary">Aplicar no quadro atual</button>
+      <button id="imgApplyCurrent" class="primary">Adicionar no quadro atual</button>
       <button id="imgApplyNewFrame">Adicionar como novo quadro</button>
+      <button id="imgApplyGifAll" hidden>Aplicar a todos os quadros do GIF</button>
       <button id="imgSkip">Pular</button>
       <button id="imgCancel">Fechar</button>
     </div>
   </div>
 </div>
 
-<!-- Modal: Import C Array -->
+<!-- Modal: Importar array C -->
 <div class="modal-backdrop" id="carrayModal" hidden>
   <div class="modal">
     <h2>Importar array C existente</h2>

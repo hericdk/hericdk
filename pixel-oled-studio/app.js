@@ -70,14 +70,14 @@
 
   function ensureActiveGroup(frame) {
     if (frame.activeGroupId && frame.groups.find((g) => g.id === frame.activeGroupId)) return frame.activeGroupId;
-    const g = { id: genId(), name: `Grupo ${frame.groups.length + 1}` };
+    const g = { id: genId(), name: `Layer ${frame.groups.length + 1}`, visible: true, locked: false };
     frame.groups.push(g);
     frame.activeGroupId = g.id;
     return g.id;
   }
   function createNewGroup() {
     const frame = currentFrame();
-    const g = { id: genId(), name: `Grupo ${frame.groups.length + 1}` };
+    const g = { id: genId(), name: `Layer ${frame.groups.length + 1}`, visible: true, locked: false };
     frame.groups.push(g);
     frame.activeGroupId = g.id;
     renderGroupsList();
@@ -203,8 +203,11 @@
     return Math.abs(rel.x) <= hw + 1.5 && Math.abs(rel.y) <= hh + 1.5;
   }
   function hitTestTopElement(frame, px, py) {
+    const lockedGroupIds = new Set(frame.groups.filter((g) => g.locked).map((g) => g.id));
     for (let i = frame.elements.length - 1; i >= 0; i--) {
-      if (hitTestElement(frame.elements[i], px, py)) return frame.elements[i];
+      const el = frame.elements[i];
+      if (lockedGroupIds.has(el.groupId)) continue;
+      if (hitTestElement(el, px, py)) return el;
     }
     return null;
   }
@@ -401,7 +404,8 @@
         ctx.fillText(el.text, -hw, -hh);
         break;
       }
-      case "freehand": {
+      case "freehand":
+      case "image": {
         if (el.mask && el.w > 0 && el.h > 0) {
           ctx.imageSmoothingEnabled = false;
           ctx.drawImage(buildMaskCanvas(el), -hw, -hh, el.w, el.h);
@@ -435,7 +439,8 @@
       img.data[o + 3] = frame.pixels[i] ? 255 : 0;
     }
     ctx.putImageData(img, 0, 0);
-    frame.elements.forEach((el) => drawElementOnCtx(ctx, el));
+    const hiddenGroupIds = new Set(frame.groups.filter((g) => g.visible === false).map((g) => g.id));
+    frame.elements.forEach((el) => { if (!hiddenGroupIds.has(el.groupId)) drawElementOnCtx(ctx, el); });
     const outImg = ctx.getImageData(0, 0, state.width, state.height);
     const out = new Uint8Array(state.width * state.height);
     for (let i = 0; i < out.length; i++) out[i] = outImg.data[i * 4 + 3] > 127 ? 1 : 0;
@@ -570,7 +575,7 @@
     if (state.selection && state.selection.type === "group") {
       const g = frame.groups.find((gr) => gr.id === state.selection.groupId);
       const count = frame.elements.filter((e) => e.groupId === state.selection.groupId).length;
-      selTxt = g ? `Grupo: ${g.name} (${count} elemento${count === 1 ? "" : "s"})` : "";
+      selTxt = g ? `Layer: ${g.name} (${count} elemento${count === 1 ? "" : "s"})` : "";
     } else if (state.selection && state.selection.type === "element") {
       const el = getElementById(frame, state.selection.elementId);
       selTxt = el ? `Elemento: ${el.type}` : "";
@@ -705,6 +710,9 @@
       if (el && (!el.mask || !el.mask.some((v) => v))) {
         frame.elements = frame.elements.filter((e) => e.id !== el.id);
       }
+    } else if (drag.mode === "resizeElement") {
+      const el = getElementById(frame, drag.elementId);
+      if (el && el.type === "image") recomputeImageMask(el);
     }
     pushHistory();
     drag = null;
@@ -1057,10 +1065,11 @@
     ctx.clearRect(0, 0, c.width, c.height);
     ctx.drawImage(off, 0, 0, c.width, c.height);
   }
-  function initMiniPreviewDrag() {
-    const panel = $("#miniPreview"), header = $("#miniPreviewHeader");
+  function initFloatingPanelDrag(panelId, headerId) {
+    const panel = $(panelId), header = $(headerId);
     let dragState = null;
     header.addEventListener("pointerdown", (e) => {
+      if (e.target.closest("button")) return;
       const rect = panel.getBoundingClientRect();
       dragState = { dx: e.clientX - rect.left, dy: e.clientY - rect.top };
       header.setPointerCapture(e.pointerId);
@@ -1079,36 +1088,61 @@
   // ---------------------------------------------------------------------
   function renderGroupsList() {
     const frame = currentFrame();
-    const activeG = frame.groups.find((g) => g.id === frame.activeGroupId);
-    $("#activeGroupLabel").textContent = "Grupo ativo: " + (activeG ? activeG.name : "—");
     const list = $("#groupsList");
     list.innerHTML = "";
     frame.groups.forEach((g) => {
       const count = frame.elements.filter((e) => e.groupId === g.id).length;
       const item = document.createElement("div");
-      item.className = "group-item" + (g.id === frame.activeGroupId ? " active" : "");
+      item.className = "group-item" + (g.id === frame.activeGroupId ? " active" : "") + (g.locked ? " locked" : "");
       const nameSpan = document.createElement("span");
       nameSpan.className = "group-name"; nameSpan.textContent = g.name;
       nameSpan.title = "Duplo clique para renomear";
       nameSpan.addEventListener("dblclick", (e) => {
         e.stopPropagation();
-        const nv = prompt("Nome do grupo:", g.name);
+        const nv = prompt("Nome da layer:", g.name);
         if (nv) { g.name = nv; renderGroupsList(); }
       });
       const countSpan = document.createElement("span");
       countSpan.className = "group-count"; countSpan.textContent = count;
+      const eyeBtn = document.createElement("button");
+      eyeBtn.className = "group-icon-btn" + (g.visible !== false ? " on" : "");
+      eyeBtn.textContent = g.visible !== false ? "👁" : "🙈";
+      eyeBtn.title = g.visible !== false ? "Ocultar layer" : "Mostrar layer";
+      eyeBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        g.visible = g.visible === false ? true : false;
+        pushHistory();
+        renderGroupsList(); render();
+      });
+      const lockBtn = document.createElement("button");
+      lockBtn.className = "group-icon-btn" + (g.locked ? " on" : "");
+      lockBtn.textContent = g.locked ? "🔒" : "🔓";
+      lockBtn.title = g.locked ? "Destravar layer" : "Travar layer (impede seleção/edição)";
+      lockBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        g.locked = !g.locked;
+        if (g.locked && state.selection) {
+          const sel = state.selection;
+          const stillValid = (sel.type === "group" && sel.groupId === g.id) ||
+            (sel.type === "element" && getElementById(frame, sel.elementId) && getElementById(frame, sel.elementId).groupId === g.id);
+          if (stillValid) state.selection = null;
+        }
+        pushHistory();
+        renderGroupsList(); render(); syncStyleControlsFromSelection();
+      });
       const delBtn = document.createElement("button");
-      delBtn.className = "group-del"; delBtn.textContent = "✕"; delBtn.title = "Excluir grupo";
+      delBtn.className = "group-del"; delBtn.textContent = "✕"; delBtn.title = "Excluir layer";
       delBtn.addEventListener("click", (e) => { e.stopPropagation(); deleteGroup(g.id); });
-      item.append(nameSpan, countSpan, delBtn);
+      item.append(nameSpan, countSpan, eyeBtn, lockBtn, delBtn);
       item.addEventListener("click", () => {
+        if (g.locked) return;
         frame.activeGroupId = g.id;
         if (count > 0) { state.selection = { type: "group", groupId: g.id }; setTool("select"); }
         renderGroupsList(); render(); updateStatusBar(); syncStyleControlsFromSelection();
       });
       list.appendChild(item);
     });
-    if (!frame.groups.length) list.innerHTML = '<p class="hint">Nenhum grupo ainda — crie uma forma ou clique em "Novo grupo".</p>';
+    if (!frame.groups.length) list.innerHTML = '<p class="hint">Nenhuma layer ainda — crie uma forma ou clique em "+ Nova layer".</p>';
   }
 
   // ---------------------------------------------------------------------
@@ -1129,11 +1163,10 @@
       $("#toggleFilled").checked = !!el.filled;
       $("#cornerRadius").value = el.radius || 0;
       $("#cornerRadiusVal").textContent = (el.radius || 0) + "px";
-      $("#colorOn").classList.toggle("active", el.value === 1);
-      $("#colorOff").classList.toggle("active", el.value === 0);
       $("#radiusBlock").hidden = el.type !== "rect";
       $("#filledBlock").hidden = !["rect", "circle", "triangle"].includes(el.type);
       $("#elEditText").hidden = el.type !== "text";
+      $("#elEditImage").hidden = el.type !== "image";
       $("#elementActions").hidden = false;
     } else {
       $("#brushSize").value = state.brushSize;
@@ -1141,11 +1174,10 @@
       $("#toggleFilled").checked = state.filled;
       $("#cornerRadius").value = state.cornerRadius;
       $("#cornerRadiusVal").textContent = state.cornerRadius + "px";
-      $("#colorOn").classList.toggle("active", state.drawValue === 1);
-      $("#colorOff").classList.toggle("active", state.drawValue === 0);
       $("#radiusBlock").hidden = state.tool !== "rect";
       $("#filledBlock").hidden = !["rect", "circle", "triangle"].includes(state.tool);
       $("#elEditText").hidden = true;
+      $("#elEditImage").hidden = true;
       $("#elementActions").hidden = !(state.selection && state.selection.type === "element");
     }
   }
@@ -1358,74 +1390,106 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
   }
 
   // ---------------------------------------------------------------------
-  // Importação / conversão de imagem
+  // Importação / conversão de imagem — vira um elemento "image" editável
+  // (móvel, redimensionável, com dither reeditável depois), igual às outras formas.
   // ---------------------------------------------------------------------
   const imgQueue = { files: [], index: 0 };
-  let currentImgEl = null;
-  let lastImportedBits = null;
+  let currentImgEl = null;      // Image ou <canvas> (quadro de GIF) fonte atual
+  let lastImportedMask = null;  // { bits, w, h } — prévia calculada
+  let lastFitBox = null;        // { dw, dh, dx, dy } relativo à tela, calculado no import
+  let imageEditingId = null;    // se setado, estamos reeditando um elemento image já existente
+  let gifFrames = null;         // array de <canvas>, um por quadro do GIF decodificado
+
+  function computeFitBox(iw, ih, boxW, boxH, fitMode) {
+    if (fitMode === "stretch") return { dw: boxW, dh: boxH, dx: 0, dy: 0 };
+    const scale = fitMode === "cover" ? Math.max(boxW / iw, boxH / ih) : Math.min(boxW / iw, boxH / ih);
+    const dw = iw * scale, dh = ih * scale;
+    return { dw, dh, dx: (boxW - dw) / 2, dy: (boxH - dh) / 2 };
+  }
+
+  function resetImageModalButtons() {
+    imageEditingId = null;
+    $("#imgApplyCurrent").textContent = "Adicionar no quadro atual";
+    $("#imgApplyNewFrame").hidden = false;
+  }
 
   function startImageImport(fileList) {
     imgQueue.files = Array.from(fileList);
     imgQueue.index = 0;
+    resetImageModalButtons();
     if (!imgQueue.files.length) return;
     $("#imageModal").hidden = false;
     loadNextQueuedImage();
   }
-  function loadNextQueuedImage() {
+  async function loadNextQueuedImage() {
+    gifFrames = null;
+    $("#imgApplyGifAll").hidden = true;
+    $("#imgGifInfo").hidden = true;
     if (imgQueue.index >= imgQueue.files.length) { $("#imageModal").hidden = true; return; }
     const file = imgQueue.files[imgQueue.index];
     $("#imgQueueInfo").textContent = `Imagem ${imgQueue.index + 1} de ${imgQueue.files.length}: ${file.name}`;
+    const isGif = file.type === "image/gif" || /\.gif$/i.test(file.name);
+    if (isGif && "ImageDecoder" in window) {
+      try {
+        const buf = await file.arrayBuffer();
+        const decoder = new ImageDecoder({ data: buf, type: "image/gif" });
+        await decoder.tracks.ready;
+        const frameCount = decoder.tracks.selectedTrack.frameCount;
+        const frames = [];
+        for (let i = 0; i < frameCount; i++) {
+          const { image } = await decoder.decode({ frameIndex: i });
+          const c = document.createElement("canvas");
+          c.width = image.displayWidth; c.height = image.displayHeight;
+          c.getContext("2d").drawImage(image, 0, 0);
+          image.close();
+          frames.push(c);
+        }
+        decoder.close();
+        gifFrames = frames;
+        $("#imgGifInfo").hidden = false;
+        $("#imgGifInfo").textContent = `GIF com ${frames.length} quadro(s) — o ajuste/dither escolhido abaixo será aplicado a todos de uma vez.`;
+        $("#imgApplyGifAll").hidden = frames.length <= 1;
+        currentImgEl = frames[0];
+        updateImagePreview();
+        return;
+      } catch (err) {
+        $("#imgGifInfo").hidden = false;
+        $("#imgGifInfo").textContent = "Não foi possível decodificar os quadros do GIF — usando só o primeiro quadro.";
+      }
+    } else if (isGif) {
+      $("#imgGifInfo").hidden = false;
+      $("#imgGifInfo").textContent = "Este navegador não decodifica todos os quadros de GIF (recurso do Chrome/Edge) — só o primeiro quadro será importado.";
+    }
     const img = new Image();
     img.onload = () => { currentImgEl = img; updateImagePreview(); };
     img.src = URL.createObjectURL(file);
   }
-  function updateImagePreview() {
-    if (!currentImgEl) return;
-    const srcC = $("#imgPreviewSrc");
-    srcC.width = currentImgEl.width; srcC.height = currentImgEl.height;
-    srcC.getContext("2d").drawImage(currentImgEl, 0, 0);
 
-    const w = state.width, h = state.height;
-    const fitMode = $("#imgFitMode").value;
-    const off = document.createElement("canvas");
-    off.width = w; off.height = h;
-    const octx = off.getContext("2d");
-    octx.fillStyle = "#000"; octx.fillRect(0, 0, w, h);
+  function imageToDataURL(img) {
+    const c = document.createElement("canvas");
+    c.width = img.width; c.height = img.height;
+    c.getContext("2d").drawImage(img, 0, 0);
+    return c.toDataURL("image/png");
+  }
 
-    const iw = currentImgEl.width, ih = currentImgEl.height;
-    let dw, dh, dx, dy;
-    if (fitMode === "stretch") { dw = w; dh = h; dx = 0; dy = 0; }
-    else if (fitMode === "cover") {
-      const scale = Math.max(w / iw, h / ih);
-      dw = iw * scale; dh = ih * scale; dx = (w - dw) / 2; dy = (h - dh) / 2;
-    } else {
-      const scale = Math.min(w / iw, h / ih);
-      dw = iw * scale; dh = ih * scale; dx = (w - dw) / 2; dy = (h - dh) / 2;
+  function adjustBrightnessContrast(gray, w, h, brightness, contrast) {
+    const c = contrast / 100;
+    const factor = (259 * (c * 255 + 255)) / (255 * (259 - c * 255));
+    const out = new Float32Array(w * h);
+    for (let i = 0; i < gray.length; i++) out[i] = Math.max(0, Math.min(255, factor * (gray[i] - 128) + 128 + brightness));
+    return out;
+  }
+  const BAYER4 = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+  function orderedDither(gray, w, h, threshold) {
+    const out = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x;
+        const t = threshold + (BAYER4[y % 4][x % 4] / 16 - 0.5) * 128;
+        out[i] = gray[i] >= t ? 1 : 0;
+      }
     }
-    octx.drawImage(currentImgEl, 0, 0, iw, ih, dx, dy, dw, dh);
-
-    const imgData = octx.getImageData(0, 0, w, h);
-    const gray = new Float32Array(w * h);
-    for (let i = 0; i < w * h; i++) {
-      const o = i * 4;
-      gray[i] = 0.299 * imgData.data[o] + 0.587 * imgData.data[o + 1] + 0.114 * imgData.data[o + 2];
-    }
-    const invert = $("#imgInvert").checked;
-    const threshold = parseInt($("#imgThreshold").value, 10);
-    const dither = $("#imgDither").checked;
-    let bits = dither ? floydSteinberg(gray, w, h, threshold) : thresholdOnly(gray, w, h, threshold);
-    if (invert) for (let i = 0; i < bits.length; i++) bits[i] = bits[i] ? 0 : 1;
-
-    lastImportedBits = bits;
-    const outC = $("#imgPreviewOut");
-    outC.width = w; outC.height = h;
-    const octx2 = outC.getContext("2d");
-    const outImg = octx2.createImageData(w, h);
-    for (let i = 0; i < bits.length; i++) {
-      const o = i * 4, on = bits[i];
-      outImg.data[o] = on ? 255 : 0; outImg.data[o + 1] = on ? 255 : 0; outImg.data[o + 2] = on ? 255 : 0; outImg.data[o + 3] = 255;
-    }
-    octx2.putImageData(outImg, 0, 0);
+    return out;
   }
   function thresholdOnly(gray, w, h, threshold) {
     const out = new Uint8Array(w * h);
@@ -1450,26 +1514,159 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
     }
     return out;
   }
-  function applyImportedBits(target) {
-    if (!lastImportedBits) return;
+  function ditherGray(gray, w, h, style, threshold) {
+    if (style === "ordered") return orderedDither(gray, w, h, threshold);
+    if (style === "threshold") return thresholdOnly(gray, w, h, threshold);
+    return floydSteinberg(gray, w, h, threshold);
+  }
+  function imageToGrayBox(imgEl, w, h) {
+    const off = document.createElement("canvas");
+    off.width = w; off.height = h;
+    const octx = off.getContext("2d");
+    octx.drawImage(imgEl, 0, 0, imgEl.width, imgEl.height, 0, 0, w, h);
+    const imgData = octx.getImageData(0, 0, w, h);
+    const gray = new Float32Array(w * h);
+    for (let i = 0; i < w * h; i++) {
+      const o = i * 4;
+      gray[i] = 0.299 * imgData.data[o] + 0.587 * imgData.data[o + 1] + 0.114 * imgData.data[o + 2];
+    }
+    return gray;
+  }
+  // Recalcula a máscara 1-bit de um elemento "image" a partir da imagem original
+  // guardada nele (el._img), usando o tamanho ATUAL da caixa (el.w/el.h) e as
+  // configurações de dither salvas no elemento — chamado ao editar dither/estilo
+  // ou depois de redimensionar o elemento pelas alças.
+  function recomputeImageMask(el) {
+    if (!el._img) return;
+    const w = Math.max(1, Math.round(el.w)), h = Math.max(1, Math.round(el.h));
+    let gray = imageToGrayBox(el._img, w, h);
+    gray = adjustBrightnessContrast(gray, w, h, el.brightness || 0, el.contrast || 0);
+    let bits = ditherGray(gray, w, h, el.ditherStyle || "floyd", el.threshold);
+    if (el.invert) for (let i = 0; i < bits.length; i++) bits[i] = bits[i] ? 0 : 1;
+    el.mask = bits; el.w = w; el.h = h;
+  }
+
+  function updateImagePreview() {
+    if (!currentImgEl) return;
+    const srcC = $("#imgPreviewSrc");
+    srcC.width = currentImgEl.width; srcC.height = currentImgEl.height;
+    srcC.getContext("2d").drawImage(currentImgEl, 0, 0);
+
+    const fitMode = $("#imgFitMode").value;
+    lastFitBox = computeFitBox(currentImgEl.width, currentImgEl.height, state.width, state.height, fitMode);
+    const w = Math.max(1, Math.round(lastFitBox.dw)), h = Math.max(1, Math.round(lastFitBox.dh));
+
+    let gray = imageToGrayBox(currentImgEl, w, h);
+    const brightness = parseInt($("#imgBrightness").value, 10), contrast = parseInt($("#imgContrast").value, 10);
+    gray = adjustBrightnessContrast(gray, w, h, brightness, contrast);
+    const threshold = parseInt($("#imgThreshold").value, 10);
+    const style = $("#imgDitherStyle").value;
+    let bits = ditherGray(gray, w, h, style, threshold);
+    if ($("#imgInvert").checked) for (let i = 0; i < bits.length; i++) bits[i] = bits[i] ? 0 : 1;
+
+    lastImportedMask = { bits, w, h };
+    const outC = $("#imgPreviewOut");
+    outC.width = w; outC.height = h;
+    const octx2 = outC.getContext("2d");
+    const outImg = octx2.createImageData(w, h);
+    for (let i = 0; i < bits.length; i++) {
+      const o = i * 4, on = bits[i];
+      outImg.data[o] = on ? 255 : 0; outImg.data[o + 1] = on ? 255 : 0; outImg.data[o + 2] = on ? 255 : 0; outImg.data[o + 3] = 255;
+    }
+    octx2.putImageData(outImg, 0, 0);
+  }
+
+  function currentImgSettings() {
+    return {
+      fitMode: $("#imgFitMode").value, ditherStyle: $("#imgDitherStyle").value,
+      threshold: parseInt($("#imgThreshold").value, 10), invert: $("#imgInvert").checked,
+      brightness: parseInt($("#imgBrightness").value, 10), contrast: parseInt($("#imgContrast").value, 10),
+    };
+  }
+  function makeImageElement(frame, imgEl, box, settings) {
+    ensureActiveGroup(frame);
+    const w = Math.max(1, Math.round(box.dw)), h = Math.max(1, Math.round(box.dh));
+    const el = {
+      id: genId(), type: "image", x: Math.round(box.dx), y: Math.round(box.dy), w, h, rotation: 0, value: 1,
+      groupId: frame.activeGroupId, mask: null, _img: imgEl, srcData: imageToDataURL(imgEl),
+      ...settings,
+    };
+    recomputeImageMask(el);
+    frame.elements.push(el);
+    return el;
+  }
+  function applyImportedImage(target) {
+    if (imageEditingId) {
+      const el = getElementById(currentFrame(), imageEditingId);
+      if (el) { Object.assign(el, currentImgSettings()); recomputeImageMask(el); pushHistory(); render(); }
+      $("#imageModal").hidden = true;
+      resetImageModalButtons();
+      return;
+    }
+    if (!currentImgEl) return;
+    const settings = currentImgSettings();
     if (target === "current") {
-      currentFrame().pixels = Uint8Array.from(lastImportedBits);
+      const el = makeImageElement(currentFrame(), currentImgEl, lastFitBox, settings);
+      state.selection = { type: "element", elementId: el.id };
     } else if (target === "new") {
       const nf = newFrame(state.width, state.height);
-      nf.pixels = Uint8Array.from(lastImportedBits);
+      const el = makeImageElement(nf, currentImgEl, lastFitBox, settings);
       state.frames.splice(state.currentFrame + 1, 0, nf);
       state.durations.splice(state.currentFrame + 1, 0, 200);
       state.currentFrame++;
+      state.selection = { type: "element", elementId: el.id };
     }
     pushHistory();
-    renderFramesList(); renderGroupsList(); render(); updateStatusBar();
+    renderFramesList(); renderGroupsList(); render(); updateStatusBar(); syncStyleControlsFromSelection();
     imgQueue.index++;
     loadNextQueuedImage();
+  }
+  function applyGifAllFrames() {
+    if (!gifFrames || !gifFrames.length) return;
+    const settings = currentImgSettings();
+    const insertAt = state.currentFrame + 1;
+    gifFrames.forEach((frameImg, i) => {
+      const box = computeFitBox(frameImg.width, frameImg.height, state.width, state.height, settings.fitMode);
+      const nf = newFrame(state.width, state.height);
+      makeImageElement(nf, frameImg, box, settings);
+      state.frames.splice(insertAt + i, 0, nf);
+      state.durations.splice(insertAt + i, 0, 100);
+    });
+    state.currentFrame = insertAt;
+    pushHistory();
+    renderFramesList(); renderGroupsList(); render(); updateStatusBar();
+    $("#imageModal").hidden = true;
+    imgQueue.index++;
+    loadNextQueuedImage();
+  }
+  function openImageEditor(el) {
+    if (!el._img) { alert("A imagem original ainda está carregando — tente novamente em instantes."); return; }
+    imageEditingId = el.id;
+    currentImgEl = el._img;
+    $("#imgFitMode").value = el.fitMode || "contain";
+    $("#imgDitherStyle").value = el.ditherStyle || "floyd";
+    $("#imgThreshold").value = el.threshold; $("#imgThresholdVal").textContent = el.threshold;
+    $("#imgInvert").checked = !!el.invert;
+    $("#imgBrightness").value = el.brightness || 0; $("#imgBrightnessVal").textContent = el.brightness || 0;
+    $("#imgContrast").value = el.contrast || 0; $("#imgContrastVal").textContent = el.contrast || 0;
+    $("#imgApplyCurrent").textContent = "Aplicar alterações";
+    $("#imgApplyNewFrame").hidden = true;
+    $("#imgApplyGifAll").hidden = true;
+    $("#imgGifInfo").hidden = true;
+    $("#imgQueueInfo").textContent = "Editando a imagem selecionada";
+    $("#imageModal").hidden = false;
+    updateImagePreview();
   }
 
   // ---------------------------------------------------------------------
   // Projeto: salvar / abrir (JSON)
   // ---------------------------------------------------------------------
+  function sanitizeElementForSave(e) {
+    const copy = { ...e };
+    delete copy._img;
+    if (copy.mask) copy.mask = Array.from(copy.mask);
+    return copy;
+  }
   function saveProjectJSON() {
     const data = {
       type: "pixeloled-studio-project",
@@ -1479,12 +1676,22 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
       durations: state.durations,
       frames: state.frames.map((f) => ({
         pixels: Array.from(f.pixels),
-        elements: f.elements,
+        elements: f.elements.map(sanitizeElementForSave),
         groups: f.groups,
         activeGroupId: f.activeGroupId,
       })),
     };
     downloadBlob(JSON.stringify(data), `${safeIdent("projeto")}.json`, "application/json");
+  }
+  function reviveElement(e) {
+    const el = { ...e };
+    if (el.mask) el.mask = Uint8Array.from(el.mask);
+    if (el.type === "image" && el.srcData) {
+      const img = new Image();
+      img.onload = () => { el._img = img; render(); };
+      img.src = el.srcData;
+    }
+    return el;
   }
   function loadProjectJSON(file) {
     const reader = new FileReader();
@@ -1498,8 +1705,8 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
           if (isV1) return { pixels: Uint8Array.from(f), elements: [], groups: [], activeGroupId: null };
           return {
             pixels: Uint8Array.from(f.pixels || []),
-            elements: (f.elements || []).map((e) => ({ ...e })),
-            groups: (f.groups || []).map((g) => ({ ...g })),
+            elements: (f.elements || []).map(reviveElement),
+            groups: (f.groups || []).map((g) => ({ visible: true, locked: false, ...g })),
             activeGroupId: f.activeGroupId || null,
           };
         });
@@ -1613,14 +1820,6 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
     });
     $("#cornerRadius").addEventListener("change", () => { if (state.selection && state.selection.type === "element") pushHistory(); });
 
-    function setDrawColor(v) {
-      withElementOrDefault((el) => { el.value = v; pushHistory(); render(); }, () => { state.drawValue = v; });
-      $("#colorOn").classList.toggle("active", v === 1);
-      $("#colorOff").classList.toggle("active", v === 0);
-    }
-    $("#colorOn").addEventListener("click", () => setDrawColor(1));
-    $("#colorOff").addEventListener("click", () => setDrawColor(0));
-
     $("#elDuplicate").addEventListener("click", duplicateSelection);
     $("#elDelete").addEventListener("click", deleteSelection);
     $("#elEditText").addEventListener("click", () => {
@@ -1648,20 +1847,57 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
       }
     });
 
-    $("#zoomSlider").addEventListener("input", (e) => { state.zoom = parseInt(e.target.value, 10); resizeCanvases(); render(); });
-    $("#zoomIn").addEventListener("click", () => { state.zoom = Math.min(20, state.zoom + 1); $("#zoomSlider").value = state.zoom; resizeCanvases(); render(); });
-    $("#zoomOut").addEventListener("click", () => { state.zoom = Math.max(2, state.zoom - 1); $("#zoomSlider").value = state.zoom; resizeCanvases(); render(); });
+    function setZoom(z) {
+      state.zoom = Math.max(2, Math.min(20, Math.round(z)));
+      $("#zoomSlider").value = state.zoom;
+      resizeCanvases(); render();
+    }
+    $("#zoomSlider").addEventListener("input", (e) => setZoom(parseInt(e.target.value, 10)));
+    $("#zoomIn").addEventListener("click", () => setZoom(state.zoom + 1));
+    $("#zoomOut").addEventListener("click", () => setZoom(state.zoom - 1));
     $("#zoomFit").addEventListener("click", () => {
       const wrap = $("#canvasWrap");
       const availW = wrap.clientWidth - 48, availH = wrap.clientHeight - 48;
-      const z = Math.max(2, Math.min(20, Math.floor(Math.min(availW / state.width, availH / state.height))));
-      state.zoom = z; $("#zoomSlider").value = z; resizeCanvases(); render();
+      setZoom(Math.floor(Math.min(availW / state.width, availH / state.height)));
     });
 
+    // Zoom por pinça de trackpad / Ctrl+scroll (desktop) e pinça de dois dedos (touch/iPad),
+    // direto no canvas — sem isso o navegador tenta dar zoom na página inteira.
+    const canvasWrapEl = $("#canvasWrap");
+    canvasWrapEl.addEventListener("wheel", (e) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      setZoom(state.zoom - e.deltaY * 0.05);
+    }, { passive: false });
+    let pinchStartDist = null, pinchStartZoom = null;
+    canvasWrapEl.addEventListener("touchstart", (e) => {
+      if (e.touches.length === 2) {
+        pinchStartDist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+        pinchStartZoom = state.zoom;
+      }
+    }, { passive: true });
+    canvasWrapEl.addEventListener("touchmove", (e) => {
+      if (e.touches.length === 2 && pinchStartDist) {
+        e.preventDefault();
+        const dist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+        setZoom(pinchStartZoom * (dist / pinchStartDist));
+      }
+    }, { passive: false });
+    canvasWrapEl.addEventListener("touchend", (e) => { if (e.touches.length < 2) pinchStartDist = null; });
+
     $("#miniPreviewToggle").addEventListener("click", () => toggleMiniPreview());
-    $("#miniPreviewClose").addEventListener("click", () => toggleMiniPreview(false));
     $("#previewPlayToggle").addEventListener("click", togglePreviewPlay);
-    initMiniPreviewDrag();
+    initFloatingPanelDrag("#miniPreview", "#miniPreviewHeader");
+
+    $("#layersToggle").addEventListener("click", () => {
+      const panel = $("#layersPanel");
+      panel.classList.toggle("collapsed");
+      $("#layersToggle").textContent = panel.classList.contains("collapsed") ? "▸" : "▾";
+    });
+    initFloatingPanelDrag("#layersPanel", "#layersPanelHeader");
+
+    $("#btnScreenSize").addEventListener("click", () => { $("#resolutionModal").hidden = false; });
+    $("#resolutionClose").addEventListener("click", () => { $("#resolutionModal").hidden = true; });
 
     $("#btnUndo").addEventListener("click", undo);
     $("#btnRedo").addEventListener("click", redo);
@@ -1704,13 +1940,25 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
     $("#fileOpenProject").addEventListener("change", (e) => { if (e.target.files[0]) loadProjectJSON(e.target.files[0]); e.target.value = ""; });
 
     $("#fileImportImage").addEventListener("change", (e) => { if (e.target.files.length) startImageImport(e.target.files); e.target.value = ""; });
-    ["imgFitMode", "imgDither", "imgInvert", "imgThreshold"].forEach((id) => {
-      $("#" + id).addEventListener("input", () => { $("#imgThresholdVal").textContent = $("#imgThreshold").value; updateImagePreview(); });
+    ["imgFitMode", "imgDitherStyle", "imgInvert", "imgThreshold", "imgBrightness", "imgContrast"].forEach((id) => {
+      $("#" + id).addEventListener("input", () => {
+        $("#imgThresholdVal").textContent = $("#imgThreshold").value;
+        $("#imgBrightnessVal").textContent = $("#imgBrightness").value;
+        $("#imgContrastVal").textContent = $("#imgContrast").value;
+        updateImagePreview();
+      });
     });
-    $("#imgApplyCurrent").addEventListener("click", () => applyImportedBits("current"));
-    $("#imgApplyNewFrame").addEventListener("click", () => applyImportedBits("new"));
+    $("#imgApplyCurrent").addEventListener("click", () => applyImportedImage("current"));
+    $("#imgApplyNewFrame").addEventListener("click", () => applyImportedImage("new"));
+    $("#imgApplyGifAll").addEventListener("click", applyGifAllFrames);
     $("#imgSkip").addEventListener("click", () => { imgQueue.index++; loadNextQueuedImage(); });
-    $("#imgCancel").addEventListener("click", () => { $("#imageModal").hidden = true; });
+    $("#imgCancel").addEventListener("click", () => { $("#imageModal").hidden = true; resetImageModalButtons(); });
+    $("#elEditImage").addEventListener("click", () => {
+      if (state.selection && state.selection.type === "element") {
+        const el = getElementById(currentFrame(), state.selection.elementId);
+        if (el && el.type === "image") openImageEditor(el);
+      }
+    });
 
     $("#btnImportCArray").addEventListener("click", () => { $("#carrayModal").hidden = false; });
     $("#carrayClose").addEventListener("click", () => { $("#carrayModal").hidden = true; });
