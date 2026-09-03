@@ -35,17 +35,11 @@
 
 ###
 
-<p align="left">I’m Heric Reis from Brazil.<br>• 🔭 I’m working as a UX designer and digital innovation strategist.<br>• 📚 I’m currently learning robotics, automation, and AI-driven technologies.<br>• ⚡ In my free time, I explore new design trends, ride my bike, and dance forró.</p>
-
-###
-
-<h3 align="left">🔥   My Stats :</h3>
-
-###
-
-<div align="center">
-  <img src="https://github-readme-stats.vercel.app/api?username=hericdk&hide_title=false&hide_rank=false&show_icons=true&include_all_commits=true&count_private=true&disable_animations=false&theme=dracula&locale=en&hide_border=true&order=1" height="250" alt="stats graph" /> <br>
-  <img src="https://github-readme-stats.vercel.app/api/top-langs?username=hericdk&locale=en&hide_title=true&layout=compact&card_width=320&langs_count=5&theme=dracula&hide_border=true&order=2" height="150" alt="languages graph"  />
-</div>
+<p align="left">
+  I’m Heric Reis from Brazil.<br><br>
+  🔭 I’m working as a UX designer and digital innovation strategist.<br>
+  📚 I’m currently learning robotics, automation, and AI-driven technologies.<br>
+  ⚡ In my free time, I explore new design trends, ride my bike, and dance forró.
+</p>
 
 ###
